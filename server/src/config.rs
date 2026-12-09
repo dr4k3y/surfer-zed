@@ -8,9 +8,11 @@ use serde_json::Value;
 /// How a remote (SSH) session makes the viewer reachable from the client's browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteAccess {
-    /// Also listen on the address the SSH client used to reach this host.
+    /// Opt-in: also listen on the address the SSH client used to reach this
+    /// host (plain HTTP on the network, trusted LAN/VPN only).
     Direct,
-    /// Listen on 127.0.0.1 only; the user forwards the port (Zed `port_forwards`).
+    /// Default: listen on 127.0.0.1 only; the user forwards the port (Zed
+    /// `port_forwards`), so viewer URLs use `localhost`.
     Forward,
 }
 
@@ -63,7 +65,7 @@ impl Default for Config {
             port: None,
             viewer: Viewer::Browser,
             surfer_path: None,
-            remote_access: RemoteAccess::Direct,
+            remote_access: RemoteAccess::Forward,
             surver: SurverMode::Auto,
             surver_threshold_mb: DEFAULT_SURVER_THRESHOLD_MB,
         }
@@ -144,19 +146,16 @@ impl Config {
         if let Some(v) = obj.get("remote_access") {
             touched = true;
             match v {
+                Value::Null => self.remote_access = Config::default().remote_access,
                 Value::String(s) if s.eq_ignore_ascii_case("direct") => {
                     self.remote_access = RemoteAccess::Direct
                 }
                 Value::String(s) if s.eq_ignore_ascii_case("forward") => {
                     self.remote_access = RemoteAccess::Forward
                 }
-                other => {
-                    // null resets silently; anything else is logged and reset too.
-                    if !other.is_null() {
-                        log_invalid("remote_access", other);
-                    }
-                    self.remote_access = RemoteAccess::Direct;
-                }
+                // Like every other key: keep the previous value. In particular an
+                // invalid value must never switch the server to direct access.
+                other => log_invalid("remote_access", other),
             }
         }
         if let Some(v) = obj.get("surver") {
@@ -204,7 +203,7 @@ mod tests {
         assert_eq!(c, Config::default());
         assert!(c.auto_open);
         assert_eq!(c.port, None);
-        assert_eq!(c.remote_access, RemoteAccess::Direct);
+        assert_eq!(c.remote_access, RemoteAccess::Forward);
         assert_eq!(c.viewer, Viewer::Browser);
         assert_eq!(c.surfer_path, None);
         assert_eq!(c.surver, SurverMode::Auto);
@@ -226,11 +225,11 @@ mod tests {
             "port": 12345,
             "viewer": "native",
             "surfer_path": "/opt/surfer/surfer",
-            "remote_access": "forward",
+            "remote_access": "direct",
             "surver": "always",
             "surver_threshold_mb": 5
         })));
-        assert_eq!(c.remote_access, RemoteAccess::Forward);
+        assert_eq!(c.remote_access, RemoteAccess::Direct);
         assert_eq!(c.surver, SurverMode::Always);
         assert_eq!(c.surver_threshold_mb, 5);
         assert!(!c.auto_open);
@@ -293,14 +292,23 @@ mod tests {
     #[test]
     fn remote_access_values() {
         let mut c = Config::default();
-        c.apply(&json!({ "remote_access": "Forward" }));
         assert_eq!(c.remote_access, RemoteAccess::Forward);
-        // Invalid values are logged and reset to the default.
-        c.apply(&json!({ "remote_access": "tunnel" }));
+        c.apply(&json!({ "remote_access": "Direct" }));
         assert_eq!(c.remote_access, RemoteAccess::Direct);
         c.apply(&json!({ "remote_access": "forward" }));
-        c.apply(&json!({ "remote_access": null }));
+        assert_eq!(c.remote_access, RemoteAccess::Forward);
+        // Invalid values are logged and ignored: the previous value stays, so a
+        // typo can never open the server to the network.
+        for invalid in [json!("tunnel"), json!(""), json!(true), json!(1), json!({})] {
+            c.apply(&json!({ "remote_access": invalid }));
+            assert_eq!(c.remote_access, RemoteAccess::Forward, "{invalid}");
+        }
+        c.apply(&json!({ "remote_access": "direct" }));
+        c.apply(&json!({ "remote_access": "lan" }));
         assert_eq!(c.remote_access, RemoteAccess::Direct);
+        // null restores the default (forward).
+        c.apply(&json!({ "remote_access": null }));
+        assert_eq!(c.remote_access, RemoteAccess::Forward);
     }
 
     #[test]

@@ -4,22 +4,35 @@
 //! surver instance (from the `surver` crate of the same Surfer release as the
 //! embedded WASM viewer) parses the file natively on a loopback port, and the
 //! viewer fetches hierarchy / time table / signals on demand through our own
-//! HTTP server, which proxies `/<token>/surver/<id>/...` to it via
+//! HTTP server, which proxies `/<token>/surver/<id>/<key>/...` to it via
 //! [`SurverManager::proxy`].
 //!
 //! Each instance runs on its own named thread with a single-threaded tokio
-//! runtime and is guarded by a random URL token of its own. Instances that saw
-//! no proxied request for [`IDLE_TIMEOUT`] are stopped by a background reaper
-//! and restarted lazily by the next [`SurverManager::proxy`] call.
+//! runtime and is guarded by a random URL token of its own. Instances are keyed
+//! on the file *version*: path, modification time and size ([`FileStamp`]).
+//! When the file was rewritten (a new simulation run), [`SurverManager::ensure`]
+//! stops the old instance and starts a new one; the version key is part of the
+//! proxied URL, so a viewer never mixes data of two versions.
+//!
+//! An instance is tracked in its slot from the moment its thread is spawned
+//! until it is stopped, also while surver still parses the file header (which
+//! can take longer than a caller wants to wait). Callers that time out get
+//! [`EnsureError::Starting`] and later calls wait for the same instance: there
+//! is at most one parse per file version at a time, and
+//! [`SurverManager::shutdown_all`] reaches starting instances too.
+//!
+//! Instances that saw no proxied request for [`IDLE_TIMEOUT`] are stopped by a
+//! background reaper and restarted lazily by the next [`SurverManager::proxy`]
+//! call (if the file did not change since).
 
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Surfer release the `surver` dependency is built from. Must equal the
 /// `SURFER_REF` default in `scripts/build-surfer-wasm.sh` and the git tag of
@@ -31,8 +44,8 @@ pub const SURVER_TAG: &str = "v0.7.0";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How often the reaper looks for idle instances.
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
-/// How long `ensure` waits for a new instance to start listening.
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a proxied request waits for a starting instance.
+pub const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many fresh ports are tried when surver cannot bind.
 const BIND_ATTEMPTS: usize = 5;
 /// Upper bound for joining instance threads when stopping them.
@@ -76,42 +89,126 @@ impl std::fmt::Debug for ProxyResponse {
     }
 }
 
+/// Why [`SurverManager::ensure`] did not return a listening instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsureError {
+    /// The instance is still parsing the file; ask again later (no duplicate
+    /// instance is started).
+    Starting,
+    /// surver cannot serve the file (unreadable, not a waveform, ...).
+    Failed(String),
+}
+
+impl std::fmt::Display for EnsureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnsureError::Starting => f.write_str("surver is still starting"),
+            EnsureError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Why [`SurverManager::proxy`] failed.
+#[derive(Debug)]
+pub enum ProxyError {
+    /// The URL names a file version that is no longer served (the file was
+    /// rewritten); the viewer has to load the file again.
+    Gone,
+    Unavailable(String),
+}
+
+impl std::fmt::Display for ProxyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProxyError::Gone => f.write_str("the file changed since it was loaded; open it again"),
+            ProxyError::Unavailable(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Version of a file on disk: an instance serves exactly one version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    mtime: Option<SystemTime>,
+}
+
+impl FileStamp {
+    pub fn of(path: &Path) -> Result<Self, String> {
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("waveform file not found: {}", path.display()));
+        }
+        Ok(Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        })
+    }
+
+    /// URL-safe key (16 hex chars) of this version of `path`.
+    pub fn key(&self, path: &Path) -> String {
+        let nanos = self
+            .mtime
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let mut bytes = path.to_string_lossy().into_owned().into_bytes();
+        bytes.push(0);
+        bytes.extend_from_slice(&self.len.to_le_bytes());
+        bytes.extend_from_slice(&nanos.to_le_bytes());
+        format!("{:016x}", crate::registry::fnv1a64(&bytes))
+    }
+}
+
 /// Starts, proxies to and stops surver instances, one per registered file id.
 pub struct SurverManager {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    slots: Mutex<HashMap<String, Slot>>,
-    /// Signalled whenever a `Starting` slot is resolved.
-    slot_changed: Condvar,
+    /// The current instance per file id (starting or listening).
+    slots: Mutex<HashMap<String, Arc<Instance>>>,
     idle_timeout: Duration,
     reap_interval: Duration,
     reaper_started: AtomicBool,
-    /// Bumped by `shutdown_all`; starts begun in an older generation are discarded.
-    generation: AtomicUsize,
-    /// Number of instances started so far (diagnostics and tests).
-    starts: AtomicUsize,
+    /// Number of instance threads spawned so far (diagnostics and tests).
+    spawns: AtomicUsize,
     agent: ureq::Agent,
 }
 
-enum Slot {
-    /// Some thread is starting an instance; others wait on `slot_changed`.
+/// Why starting an instance failed.
+#[derive(Debug, Clone)]
+enum StartError {
+    /// surver could not bind its port; another port may work.
+    Bind(String),
+    Fatal(String),
+}
+
+/// State of an instance as seen by a waiting caller.
+enum StartState {
+    Listening,
     Starting,
-    Running(Arc<Instance>),
+    Failed(StartError),
 }
 
 struct Instance {
     id: String,
     path: PathBuf,
+    stamp: FileStamp,
+    /// [`FileStamp::key`] of the served version (part of the proxied URL).
+    key: String,
     port: u16,
     /// Secret first path segment expected by surver. Never logged.
     token: String,
+    /// Set by surver once it listens.
+    started: Arc<AtomicBool>,
+    /// Set by the instance thread right before it exits.
+    finished: Arc<AtomicBool>,
+    /// Why the instance thread exited before listening.
+    start_error: Arc<Mutex<Option<StartError>>>,
     last_access: Mutex<Instant>,
     /// Proxied requests whose body has not been dropped yet.
     active: AtomicUsize,
-    /// Set by the instance thread right before it exits.
-    finished: Arc<AtomicBool>,
     shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -129,7 +226,36 @@ impl Instance {
         !self.finished.load(Ordering::SeqCst)
     }
 
-    /// Asks the instance thread to stop; does not wait.
+    fn is_listening(&self) -> bool {
+        self.started.load(Ordering::SeqCst) && self.is_alive()
+    }
+
+    /// Waits until the instance listens, fails, or `deadline` passes.
+    fn wait_started(&self, deadline: Instant) -> StartState {
+        loop {
+            if !self.is_alive() {
+                let err = lock(&self.start_error).clone().unwrap_or_else(|| {
+                    StartError::Fatal(if self.started.load(Ordering::SeqCst) {
+                        "surver stopped".to_owned()
+                    } else {
+                        "surver thread exited unexpectedly".to_owned()
+                    })
+                });
+                return StartState::Failed(err);
+            }
+            if self.started.load(Ordering::SeqCst) {
+                return StartState::Listening;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return StartState::Starting;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+        }
+    }
+
+    /// Asks the instance thread to stop; does not wait. A thread that is
+    /// still parsing the file header notices it at its next await point.
     fn signal_stop(&self) {
         if let Some(tx) = lock(&self.shutdown).take() {
             let _ = tx.send(());
@@ -168,13 +294,6 @@ impl Instance {
     }
 }
 
-/// Why starting an instance failed.
-enum StartError {
-    /// surver could not bind its port; another port may work.
-    Bind(String),
-    Fatal(String),
-}
-
 impl SurverManager {
     /// Creates an empty manager; no threads are started until first use.
     pub fn new() -> Self {
@@ -199,137 +318,190 @@ impl SurverManager {
         Self {
             inner: Arc::new(Inner {
                 slots: Mutex::new(HashMap::new()),
-                slot_changed: Condvar::new(),
                 idle_timeout,
                 reap_interval,
                 reaper_started: AtomicBool::new(false),
-                generation: AtomicUsize::new(0),
-                starts: AtomicUsize::new(0),
+                spawns: AtomicUsize::new(0),
                 agent,
             }),
         }
     }
 
-    /// Starts (if needed) a surver instance for the registered file `id` at
-    /// `path` and returns once it is listening.
-    pub fn ensure(&self, id: &str, path: &Path) -> Result<(), String> {
-        self.ensure_instance(id, path).map(|_| ())
+    /// Makes sure a surver instance serves the current version of the
+    /// registered file `id` at `path`, waiting up to `wait` for it to listen.
+    /// Returns the version key to use in proxied URLs. A file rewritten since
+    /// the instance started gets a new instance (the old one is stopped).
+    /// [`EnsureError::Starting`] means the instance is still parsing; it stays
+    /// tracked and later calls wait for it instead of starting another one.
+    pub fn ensure(&self, id: &str, path: &Path, wait: Duration) -> Result<String, EnsureError> {
+        self.ensure_instance(id, path, wait)
+            .map(|inst| inst.key.clone())
     }
 
-    fn ensure_instance(&self, id: &str, path: &Path) -> Result<Arc<Instance>, String> {
+    fn ensure_instance(
+        &self,
+        id: &str,
+        path: &Path,
+        wait: Duration,
+    ) -> Result<Arc<Instance>, EnsureError> {
         self.start_reaper();
-        let mut slots = lock(&self.inner.slots);
+        let stamp = FileStamp::of(path).map_err(EnsureError::Failed)?;
+        let deadline = Instant::now() + wait;
+        let mut attempt = 1;
         loop {
-            match slots.get(id) {
-                Some(Slot::Running(inst)) if inst.is_alive() && inst.path == path => {
+            let inst = self.current_or_spawn(id, path, &stamp)?;
+            match inst.wait_started(deadline) {
+                StartState::Listening => {
                     inst.touch();
-                    return Ok(inst.clone());
+                    return Ok(inst);
                 }
-                Some(Slot::Running(_)) => {
-                    // Dead, or the id now refers to another file: replace it.
-                    if let Some(Slot::Running(old)) = slots.remove(id) {
-                        drop(slots);
-                        if old.is_alive() {
-                            eprintln!("[surfer-zed] surver for {id}: file changed, restarting");
-                        } else {
-                            eprintln!("[surfer-zed] surver for {id} has stopped, restarting");
+                StartState::Starting => return Err(EnsureError::Starting),
+                StartState::Failed(err) => {
+                    self.remove_if_current(id, &inst);
+                    inst.join(Instant::now() + STOP_TIMEOUT);
+                    match err {
+                        StartError::Bind(e) if attempt < BIND_ATTEMPTS => {
+                            eprintln!(
+                                "[surfer-zed] surver for {id} could not bind 127.0.0.1:{} (attempt {attempt}/{BIND_ATTEMPTS}): {e}",
+                                inst.port
+                            );
+                            attempt += 1;
                         }
-                        old.stop();
-                        slots = lock(&self.inner.slots);
+                        StartError::Bind(e) => {
+                            return Err(EnsureError::Failed(format!(
+                                "surver could not bind a loopback port: {e}"
+                            )));
+                        }
+                        StartError::Fatal(e) => {
+                            eprintln!("[surfer-zed] surver for {id} failed to start: {e}");
+                            return Err(EnsureError::Failed(e));
+                        }
                     }
                 }
-                Some(Slot::Starting) => {
-                    slots = self
-                        .inner
-                        .slot_changed
-                        .wait(slots)
-                        .unwrap_or_else(|e| e.into_inner());
-                }
-                None => break,
             }
         }
-        slots.insert(id.to_owned(), Slot::Starting);
-        let generation = self.inner.generation.load(Ordering::SeqCst);
-        drop(slots);
+    }
 
-        let started = start_instance(id, path);
-        if let Ok(inst) = &started {
-            self.inner.starts.fetch_add(1, Ordering::SeqCst);
-            inst.touch();
-        }
-
+    /// Returns the tracked instance for this version of the file, or spawns
+    /// one (replacing and stopping an instance of another version or a dead one).
+    fn current_or_spawn(
+        &self,
+        id: &str,
+        path: &Path,
+        stamp: &FileStamp,
+    ) -> Result<Arc<Instance>, EnsureError> {
         let mut slots = lock(&self.inner.slots);
-        let result = match started {
-            Ok(inst) if self.inner.generation.load(Ordering::SeqCst) == generation => {
-                slots.insert(id.to_owned(), Slot::Running(inst.clone()));
-                Ok(inst)
+        if let Some(cur) = slots.get(id) {
+            if cur.is_alive() && cur.path == path && cur.stamp == *stamp {
+                return Ok(cur.clone());
             }
-            Ok(inst) => {
-                // shutdown_all() ran while we were starting.
-                slots.remove(id);
-                drop(slots);
-                inst.stop();
-                slots = lock(&self.inner.slots);
-                Err("surver manager is shutting down".to_owned())
+        }
+        let inst = spawn_instance(id, path, stamp.clone()).map_err(EnsureError::Failed)?;
+        self.inner.spawns.fetch_add(1, Ordering::SeqCst);
+        let old = slots.insert(id.to_owned(), inst.clone());
+        drop(slots);
+        if let Some(old) = old {
+            if old.is_alive() {
+                eprintln!("[surfer-zed] surver for {id}: the file changed, restarting");
+            } else {
+                eprintln!("[surfer-zed] surver for {id} has stopped, restarting");
             }
-            Err(e) => {
-                slots.remove(id);
-                Err(e)
+            old.stop();
+        }
+        Ok(inst)
+    }
+
+    /// Removes `inst` from its slot if it is still the current one.
+    fn remove_if_current(&self, id: &str, inst: &Arc<Instance>) {
+        let mut slots = lock(&self.inner.slots);
+        if slots.get(id).is_some_and(|cur| Arc::ptr_eq(cur, inst)) {
+            slots.remove(id);
+        }
+    }
+
+    /// The instance serving version `key` of file `id`, started if needed
+    /// (only when `key` is still the current version of the file).
+    fn instance_for(&self, id: &str, key: &str, path: &Path) -> Result<Arc<Instance>, ProxyError> {
+        let tracked = lock(&self.inner.slots)
+            .get(id)
+            .filter(|i| i.key == key && i.is_alive())
+            .cloned();
+        let inst = match tracked {
+            Some(inst) => inst,
+            None => {
+                // Stopped (idle) or replaced: restart only the same version.
+                let stamp = FileStamp::of(path).map_err(ProxyError::Unavailable)?;
+                if stamp.key(path) != key {
+                    return Err(ProxyError::Gone);
+                }
+                self.current_or_spawn(id, path, &stamp)
+                    .map_err(|e| ProxyError::Unavailable(e.to_string()))?
             }
         };
-        drop(slots);
-        self.inner.slot_changed.notify_all();
-        result
+        if inst.key != key {
+            return Err(ProxyError::Gone);
+        }
+        match inst.wait_started(Instant::now() + START_TIMEOUT) {
+            StartState::Listening => Ok(inst),
+            StartState::Starting => Err(ProxyError::Unavailable(EnsureError::Starting.to_string())),
+            StartState::Failed(StartError::Bind(e) | StartError::Fatal(e)) => {
+                self.remove_if_current(id, &inst);
+                Err(ProxyError::Unavailable(e))
+            }
+        }
     }
 
     /// Proxies `GET <rest>` (`""` for the base URL, else e.g. `get_status` or
-    /// `0/get_signals/1/2`) to the instance for `id`, starting it if needed.
-    pub fn proxy(&self, id: &str, path: &Path, rest: &str) -> Result<ProxyResponse, String> {
+    /// `0/get_signals/1/2`) to the instance serving version `key` of `id`.
+    pub fn proxy(
+        &self,
+        id: &str,
+        key: &str,
+        path: &Path,
+        rest: &str,
+    ) -> Result<ProxyResponse, ProxyError> {
         let rest = rest.trim_start_matches('/');
         if !rest
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
         {
-            return Err(format!("invalid surver request path {rest:?}"));
+            return Err(ProxyError::Unavailable(format!(
+                "invalid surver request path {rest:?}"
+            )));
         }
+        self.start_reaper();
 
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let inst = self.ensure_instance(id, path)?;
+            let inst = self.instance_for(id, key, path)?;
             inst.touch();
             inst.active.fetch_add(1, Ordering::SeqCst);
             let guard = ActiveGuard(inst.clone());
             match self.inner.agent.get(&inst.url(rest)).call() {
                 Ok(response) => return Ok(into_proxy_response(response, guard)),
                 Err(e) if attempt == 1 && is_connect_error(&e) => {
-                    // The instance died between ensure() and the request: restart once.
+                    // The instance died between the lookup and the request: restart once.
                     eprintln!("[surfer-zed] surver for {id} unreachable ({e}); restarting");
                     drop(guard);
-                    self.discard(id, &inst);
+                    self.remove_if_current(id, &inst);
+                    inst.stop();
                 }
-                Err(e) => return Err(format!("surver request for {id} failed: {e}")),
+                Err(e) => {
+                    return Err(ProxyError::Unavailable(format!(
+                        "surver request for {id} failed: {e}"
+                    )))
+                }
             }
         }
     }
 
-    /// Stops every instance (called on LSP shutdown). Bounded wait.
+    /// Stops every instance, including those still starting (called on LSP
+    /// shutdown). Bounded wait: a thread still busy parsing a header is
+    /// detached and exits at its next await point.
     pub fn shutdown_all(&self) {
-        self.inner.generation.fetch_add(1, Ordering::SeqCst);
-        let instances: Vec<Arc<Instance>> = {
-            let mut slots = lock(&self.inner.slots);
-            let ids: Vec<String> = slots
-                .iter()
-                .filter(|(_, slot)| matches!(slot, Slot::Running(_)))
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| match slots.remove(&id) {
-                    Some(Slot::Running(inst)) => Some(inst),
-                    _ => None,
-                })
-                .collect()
-        };
+        let instances: Vec<Arc<Instance>> =
+            lock(&self.inner.slots).drain().map(|(_, i)| i).collect();
         if instances.is_empty() {
             return;
         }
@@ -344,17 +516,6 @@ impl SurverManager {
             "[surfer-zed] stopped {} surver instance(s)",
             instances.len()
         );
-    }
-
-    /// Removes `inst` from its slot (if it is still the current one) and stops it.
-    fn discard(&self, id: &str, inst: &Arc<Instance>) {
-        {
-            let mut slots = lock(&self.inner.slots);
-            if matches!(slots.get(id), Some(Slot::Running(cur)) if Arc::ptr_eq(cur, inst)) {
-                slots.remove(id);
-            }
-        }
-        inst.stop();
     }
 
     fn start_reaper(&self) {
@@ -374,12 +535,19 @@ impl SurverManager {
 
     #[cfg(test)]
     fn is_running(&self, id: &str) -> bool {
-        matches!(lock(&self.inner.slots).get(id), Some(Slot::Running(i)) if i.is_alive())
+        lock(&self.inner.slots)
+            .get(id)
+            .is_some_and(|i| i.is_listening())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_tracked(&self, id: &str) -> bool {
+        lock(&self.inner.slots).contains_key(id)
     }
 
     #[cfg(test)]
     fn start_count(&self) -> usize {
-        self.inner.starts.load(Ordering::SeqCst)
+        self.inner.spawns.load(Ordering::SeqCst)
     }
 }
 
@@ -395,7 +563,8 @@ impl Drop for SurverManager {
     }
 }
 
-/// Periodically stops idle instances; exits once the manager is gone.
+/// Periodically stops idle and dead instances; exits once the manager is gone.
+/// Instances that are still starting are left alone.
 fn reaper(inner: Weak<Inner>, interval: Duration) {
     loop {
         std::thread::sleep(interval);
@@ -406,23 +575,15 @@ fn reaper(inner: Weak<Inner>, interval: Duration) {
             let mut slots = lock(&inner.slots);
             let ids: Vec<String> = slots
                 .iter()
-                .filter_map(|(id, slot)| match slot {
-                    Slot::Running(inst)
-                        if !inst.is_alive()
-                            || (inst.active.load(Ordering::SeqCst) == 0
-                                && inst.idle_for() >= inner.idle_timeout) =>
-                    {
-                        Some(id.clone())
-                    }
-                    _ => None,
+                .filter(|(_, inst)| {
+                    !inst.is_alive()
+                        || (inst.is_listening()
+                            && inst.active.load(Ordering::SeqCst) == 0
+                            && inst.idle_for() >= inner.idle_timeout)
                 })
+                .map(|(id, _)| id.clone())
                 .collect();
-            ids.iter()
-                .filter_map(|id| match slots.remove(id) {
-                    Some(Slot::Running(inst)) => Some(inst),
-                    _ => None,
-                })
-                .collect()
+            ids.iter().filter_map(|id| slots.remove(id)).collect()
         };
         drop(inner);
         for inst in idle {
@@ -438,68 +599,35 @@ fn reaper(inner: Weak<Inner>, interval: Duration) {
     }
 }
 
-/// Starts a new instance, retrying with fresh ports if binding fails.
-fn start_instance(id: &str, path: &Path) -> Result<Arc<Instance>, String> {
+/// Spawns the instance thread for one version of a file; does not wait for
+/// it to listen (see [`Instance::wait_started`]).
+fn spawn_instance(id: &str, path: &Path, stamp: FileStamp) -> Result<Arc<Instance>, String> {
     let path_str = path
         .to_str()
-        .ok_or_else(|| format!("surver needs a UTF-8 path, got {}", path.display()))?;
-    if !path.is_file() {
-        return Err(format!("waveform file not found: {}", path.display()));
-    }
-    let mut last_err = String::new();
-    for attempt in 1..=BIND_ATTEMPTS {
-        let port = free_port().map_err(|e| format!("no free loopback port: {e}"))?;
-        let token = random_token()?;
-        match spawn_instance(id, path, path_str, port, token) {
-            Ok(inst) => {
-                eprintln!(
-                    "[surfer-zed] surver {SURVER_TAG} for {id} listening on 127.0.0.1:{port} ({})",
-                    path.display()
-                );
-                return Ok(inst);
-            }
-            Err(StartError::Bind(e)) => {
-                eprintln!(
-                    "[surfer-zed] surver for {id} could not bind 127.0.0.1:{port} (attempt {attempt}/{BIND_ATTEMPTS}): {e}"
-                );
-                last_err = e;
-            }
-            Err(StartError::Fatal(e)) => {
-                eprintln!("[surfer-zed] surver for {id} failed to start: {e}");
-                return Err(e);
-            }
-        }
-    }
-    Err(format!("surver could not bind a loopback port: {last_err}"))
-}
-
-/// Spawns the instance thread and waits until surver listens (or fails).
-fn spawn_instance(
-    id: &str,
-    path: &Path,
-    path_str: &str,
-    port: u16,
-    token: String,
-) -> Result<Arc<Instance>, StartError> {
-    let started: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        .ok_or_else(|| format!("surver needs a UTF-8 path, got {}", path.display()))?
+        .to_owned();
+    let port = free_port().map_err(|e| format!("no free loopback port: {e}"))?;
+    let token = random_token()?;
+    let started = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
+    let start_error: Arc<Mutex<Option<StartError>>> = Arc::new(Mutex::new(None));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let (early_tx, early_rx) = mpsc::channel::<StartError>();
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| StartError::Fatal(format!("cannot create tokio runtime: {e}")))?;
+        .map_err(|e| format!("cannot create tokio runtime: {e}"))?;
 
     let thread = {
         let started = started.clone();
         let finished = finished.clone();
-        let files = vec![path_str.to_owned()];
+        let start_error = start_error.clone();
         let token = token.clone();
         let id = id.to_owned();
         std::thread::Builder::new()
             .name(format!("surver-{id}"))
             .spawn(move || {
+                let files = vec![path_str];
                 let outcome = runtime.block_on(async {
                     tokio::select! {
                         r = surver::surver_main(
@@ -530,7 +658,7 @@ fn spawn_instance(
                             )
                         });
                         let msg = format!("{e:#}");
-                        let _ = early_tx.send(if bind_failed {
+                        *lock(&start_error) = Some(if bind_failed {
                             StartError::Bind(msg)
                         } else {
                             StartError::Fatal(msg)
@@ -539,49 +667,28 @@ fn spawn_instance(
                 }
                 finished.store(true, Ordering::SeqCst);
             })
-            .map_err(|e| StartError::Fatal(format!("cannot spawn surver thread: {e}")))?
+            .map_err(|e| format!("cannot spawn surver thread: {e}"))?
     };
-
-    let inst = Arc::new(Instance {
+    eprintln!(
+        "[surfer-zed] starting surver {SURVER_TAG} for {id} on 127.0.0.1:{port} ({})",
+        path.display()
+    );
+    let key = stamp.key(path);
+    Ok(Arc::new(Instance {
         id: id.to_owned(),
         path: path.to_owned(),
+        stamp,
+        key,
         port,
         token,
+        started,
+        finished,
+        start_error,
         last_access: Mutex::new(Instant::now()),
         active: AtomicUsize::new(0),
-        finished,
         shutdown: Mutex::new(Some(shutdown_tx)),
         thread: Mutex::new(Some(thread)),
-    });
-
-    let deadline = Instant::now() + START_TIMEOUT;
-    loop {
-        if started.load(Ordering::SeqCst) {
-            return Ok(inst);
-        }
-        match early_rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(err) => {
-                inst.join(Instant::now() + STOP_TIMEOUT);
-                return Err(err);
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) if !started.load(Ordering::SeqCst) => {
-                inst.join(Instant::now() + STOP_TIMEOUT);
-                return Err(StartError::Fatal(
-                    "surver thread exited unexpectedly".into(),
-                ));
-            }
-            Err(_) => {}
-        }
-        if Instant::now() >= deadline {
-            // Header parsing may still block the runtime; the thread stops at
-            // its next await point and is detached.
-            inst.signal_stop();
-            return Err(StartError::Fatal(format!(
-                "surver did not start within {}s",
-                START_TIMEOUT.as_secs()
-            )));
-        }
-    }
+    }))
 }
 
 /// Decrements the instance's in-flight counter when the response body is dropped.
@@ -764,10 +871,11 @@ mod tests {
     fn surver_proxy_serves_surfer_protocol() {
         let vcd = TempVcd::new("proxy");
         let mgr = SurverManager::new();
-        mgr.ensure("f1", &vcd.path).unwrap();
+        let key = mgr.ensure("f1", &vcd.path, START_TIMEOUT).unwrap();
+        assert_eq!(key, FileStamp::of(&vcd.path).unwrap().key(&vcd.path));
         assert!(mgr.is_running("f1"));
 
-        let info = mgr.proxy("f1", &vcd.path, "").unwrap();
+        let info = mgr.proxy("f1", &key, &vcd.path, "").unwrap();
         assert_eq!(info.status, 200);
         assert_eq!(header(&info, "Server"), Some("Surfer"));
         assert!(header(&info, "x-wellen-version").is_some());
@@ -779,14 +887,14 @@ mod tests {
         let html = String::from_utf8(body(info)).unwrap();
         assert!(html.contains("Surver"));
 
-        let status = mgr.proxy("f1", &vcd.path, "get_status").unwrap();
+        let status = mgr.proxy("f1", &key, &vcd.path, "get_status").unwrap();
         assert_eq!(status.status, 200);
         assert_eq!(header(&status, "Content-Type"), Some("application/json"));
         let json: serde_json::Value = serde_json::from_slice(&body(status)).unwrap();
         assert!(json["wellen_version"].is_string());
         assert_eq!(json["file_infos"].as_array().unwrap().len(), 1);
 
-        let hier = mgr.proxy("f1", &vcd.path, "0/get_hierarchy").unwrap();
+        let hier = mgr.proxy("f1", &key, &vcd.path, "0/get_hierarchy").unwrap();
         assert_eq!(hier.status, 200);
         assert_eq!(
             header(&hier, "Content-Type"),
@@ -798,16 +906,25 @@ mod tests {
         assert_eq!(len, Some(bytes.len() as u64));
 
         // Waits for the body to be parsed.
-        let tt = mgr.proxy("f1", &vcd.path, "0/get_time_table").unwrap();
+        let tt = mgr
+            .proxy("f1", &key, &vcd.path, "0/get_time_table")
+            .unwrap();
         assert_eq!(tt.status, 200);
         assert!(!body(tt).is_empty());
-        let sig = mgr.proxy("f1", &vcd.path, "0/get_signals/0/1").unwrap();
+        let sig = mgr
+            .proxy("f1", &key, &vcd.path, "0/get_signals/0/1")
+            .unwrap();
         assert_eq!(sig.status, 200);
         assert!(!body(sig).is_empty());
 
-        let missing = mgr.proxy("f1", &vcd.path, "nope").unwrap();
+        let missing = mgr.proxy("f1", &key, &vcd.path, "nope").unwrap();
         assert_eq!(missing.status, 404);
-        assert!(mgr.proxy("f1", &vcd.path, "a?b").is_err());
+        assert!(mgr.proxy("f1", &key, &vcd.path, "a?b").is_err());
+        // An unknown version key is never served.
+        assert!(matches!(
+            mgr.proxy("f1", "0000000000000000", &vcd.path, "get_status"),
+            Err(ProxyError::Gone)
+        ));
 
         assert_eq!(mgr.start_count(), 1);
         mgr.shutdown_all();
@@ -818,12 +935,19 @@ mod tests {
     fn surver_ensure_rejects_bad_files() {
         let vcd = TempVcd::new("bad");
         let mgr = SurverManager::new();
-        assert!(mgr.ensure("missing", &vcd.dir.join("missing.vcd")).is_err());
+        assert!(matches!(
+            mgr.ensure("missing", &vcd.dir.join("missing.vcd"), START_TIMEOUT),
+            Err(EnsureError::Failed(_))
+        ));
+        assert_eq!(mgr.start_count(), 0);
         let garbage = vcd.dir.join("garbage.vcd");
         std::fs::write(&garbage, b"this is not a waveform").unwrap();
-        assert!(mgr.ensure("garbage", &garbage).is_err());
+        assert!(matches!(
+            mgr.ensure("garbage", &garbage, START_TIMEOUT),
+            Err(EnsureError::Failed(_))
+        ));
         assert!(!mgr.is_running("garbage"));
-        assert_eq!(mgr.start_count(), 0);
+        assert!(!mgr.is_tracked("garbage"));
     }
 
     #[test]
@@ -831,7 +955,7 @@ mod tests {
         let vcd = TempVcd::new("reaper");
         let mgr =
             SurverManager::with_timeouts(Duration::from_millis(200), Duration::from_millis(50));
-        mgr.ensure("f1", &vcd.path).unwrap();
+        let key = mgr.ensure("f1", &vcd.path, START_TIMEOUT).unwrap();
         assert!(mgr.is_running("f1"));
         let deadline = Instant::now() + Duration::from_secs(10);
         while mgr.is_running("f1") && Instant::now() < deadline {
@@ -839,7 +963,7 @@ mod tests {
         }
         assert!(!mgr.is_running("f1"), "idle instance was not reaped");
 
-        let r = mgr.proxy("f1", &vcd.path, "get_status").unwrap();
+        let r = mgr.proxy("f1", &key, &vcd.path, "get_status").unwrap();
         assert_eq!(r.status, 200);
         assert_eq!(mgr.start_count(), 2);
         // A body that is still being read keeps the instance alive.
@@ -856,18 +980,9 @@ mod tests {
         let a = TempVcd::new("shutdown-a");
         let b = TempVcd::new("shutdown-b");
         let mgr = SurverManager::new();
-        mgr.ensure("a", &a.path).unwrap();
-        mgr.ensure("b", &b.path).unwrap();
-        let ports: Vec<u16> = {
-            let slots = lock(&mgr.inner.slots);
-            slots
-                .values()
-                .map(|s| match s {
-                    Slot::Running(i) => i.port,
-                    Slot::Starting => unreachable!(),
-                })
-                .collect()
-        };
+        mgr.ensure("a", &a.path, START_TIMEOUT).unwrap();
+        mgr.ensure("b", &b.path, START_TIMEOUT).unwrap();
+        let ports: Vec<u16> = lock(&mgr.inner.slots).values().map(|i| i.port).collect();
         mgr.shutdown_all();
         assert!(!mgr.is_running("a") && !mgr.is_running("b"));
         for port in ports {
@@ -879,7 +994,7 @@ mod tests {
             );
         }
         // The manager stays usable afterwards.
-        mgr.ensure("a", &a.path).unwrap();
+        mgr.ensure("a", &a.path, START_TIMEOUT).unwrap();
         assert!(mgr.is_running("a"));
     }
 
@@ -891,7 +1006,7 @@ mod tests {
             .map(|_| {
                 let mgr = mgr.clone();
                 let path = vcd.path.clone();
-                std::thread::spawn(move || mgr.ensure("same", &path))
+                std::thread::spawn(move || mgr.ensure("same", &path, START_TIMEOUT))
             })
             .collect();
         for h in handles {
@@ -899,6 +1014,129 @@ mod tests {
         }
         assert_eq!(mgr.start_count(), 1);
         assert!(mgr.is_running("same"));
+    }
+
+    #[test]
+    fn surver_rewritten_file_gets_a_new_instance() {
+        let vcd = TempVcd::new("rewrite");
+        let mgr = SurverManager::new();
+        let old_key = mgr.ensure("f", &vcd.path, START_TIMEOUT).unwrap();
+        let old_port = lock(&mgr.inner.slots)["f"].port;
+        let hier = body(
+            mgr.proxy("f", &old_key, &vcd.path, "0/get_hierarchy")
+                .unwrap(),
+        );
+        assert!(!contains(&hier, b"fresh_signal"));
+        // Unchanged file: the instance is reused.
+        assert_eq!(mgr.ensure("f", &vcd.path, START_TIMEOUT).unwrap(), old_key);
+        assert_eq!(mgr.start_count(), 1);
+
+        // A new simulation run rewrites the file (other signals, other size).
+        std::fs::write(
+            &vcd.path,
+            "$timescale 1ns $end\n$scope module top $end\n$var wire 1 # fresh_signal $end\n\
+             $upscope $end\n$enddefinitions $end\n#0\n0#\n#100\n1#\n#200\n0#\n",
+        )
+        .unwrap();
+        let new_key = mgr.ensure("f", &vcd.path, START_TIMEOUT).unwrap();
+        assert_ne!(new_key, old_key);
+        assert_eq!(mgr.start_count(), 2);
+        let hier = body(
+            mgr.proxy("f", &new_key, &vcd.path, "0/get_hierarchy")
+                .unwrap(),
+        );
+        assert!(contains(&hier, b"fresh_signal"));
+        let status: serde_json::Value = serde_json::from_slice(&body(
+            mgr.proxy("f", &new_key, &vcd.path, "get_status").unwrap(),
+        ))
+        .unwrap();
+        assert!(status["file_infos"][0]["bytes"].as_u64().unwrap() > 0);
+
+        // The old instance is stopped and its version is gone for good.
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], old_port));
+        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err());
+        assert!(matches!(
+            mgr.proxy("f", &old_key, &vcd.path, "get_status"),
+            Err(ProxyError::Gone)
+        ));
+        assert_eq!(mgr.start_count(), 2);
+        mgr.shutdown_all();
+    }
+
+    #[test]
+    fn surver_idle_restart_keeps_the_version_and_refuses_changed_files() {
+        let vcd = TempVcd::new("idle-version");
+        let mgr =
+            SurverManager::with_timeouts(Duration::from_millis(100), Duration::from_millis(30));
+        let key = mgr.ensure("f", &vcd.path, START_TIMEOUT).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mgr.is_tracked("f") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(!mgr.is_tracked("f"), "idle instance was not reaped");
+        // Same version: restarted transparently by the proxy.
+        assert_eq!(
+            mgr.proxy("f", &key, &vcd.path, "get_status")
+                .unwrap()
+                .status,
+            200
+        );
+        mgr.shutdown_all();
+        // Changed file: the old URL must not silently serve the new content.
+        std::fs::write(&vcd.path, format!("{VCD}#20\n0!\n")).unwrap();
+        assert!(matches!(
+            mgr.proxy("f", &key, &vcd.path, "get_status"),
+            Err(ProxyError::Gone)
+        ));
+    }
+
+    #[test]
+    fn surver_starting_instance_is_tracked_and_never_duplicated() {
+        let vcd = TempVcd::new("starting");
+        let mgr = Arc::new(SurverManager::new());
+        // Nobody waits: the caller learns that surver is still starting...
+        assert_eq!(
+            mgr.ensure("s", &vcd.path, Duration::ZERO),
+            Err(EnsureError::Starting)
+        );
+        assert!(mgr.is_tracked("s"));
+        // ...and repeated or concurrent calls attach to the same instance.
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let mgr = mgr.clone();
+                let path = vcd.path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        let _ = mgr.ensure("s", &path, Duration::ZERO);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        mgr.ensure("s", &vcd.path, START_TIMEOUT).unwrap();
+        assert_eq!(mgr.start_count(), 1);
+        assert!(mgr.is_running("s"));
+        mgr.shutdown_all();
+    }
+
+    #[test]
+    fn surver_shutdown_all_reaches_starting_instances() {
+        let vcd = TempVcd::new("shutdown-starting");
+        let mgr = SurverManager::new();
+        assert_eq!(
+            mgr.ensure("s", &vcd.path, Duration::ZERO),
+            Err(EnsureError::Starting)
+        );
+        let inst = lock(&mgr.inner.slots)["s"].clone();
+        mgr.shutdown_all();
+        assert!(!mgr.is_tracked("s"));
+        assert!(!inst.is_alive(), "starting instance was not stopped");
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
     }
 
     /// The Surfer client rejects responses without `Server: Surfer`. tiny_http

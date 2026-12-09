@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
@@ -221,15 +222,163 @@ enum Pending {
     ShowDocument { url: String },
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Outgoing side of the LSP connection. Cloneable and `Send`, so worker
+/// threads (waiting for a viewer tab's acknowledgement or for a delegated
+/// open) can send notifications and `window/showDocument` requests while the
+/// main loop keeps serving Zed. Request ids and their pending state are shared.
+#[derive(Clone)]
+struct Outbox {
+    sender: Arc<dyn Fn(Message) -> bool + Send + Sync>,
+    pending: Arc<Mutex<HashMap<RequestId, Pending>>>,
+    next_request_id: Arc<AtomicU64>,
+    show_document: bool,
+}
+
+impl Outbox {
+    fn new(conn: &Connection, show_document: bool) -> Self {
+        let sender = conn.sender.clone();
+        Self {
+            sender: Arc::new(move |msg| sender.send(msg).is_ok()),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_request_id: Arc::new(AtomicU64::new(1)),
+            show_document,
+        }
+    }
+
+    fn send(&self, msg: impl Into<Message>) {
+        if !(self.sender)(msg.into()) {
+            log("client channel closed; dropping message");
+        }
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        self.send(Notification::new(method.to_owned(), params));
+    }
+
+    fn show_message(&self, typ: MessageType, message: &str) {
+        log(message);
+        self.notify(
+            "window/showMessage",
+            json!({ "type": typ, "message": message }),
+        );
+    }
+
+    fn log_message(&self, typ: MessageType, message: &str) {
+        log(message);
+        self.notify(
+            "window/logMessage",
+            json!({ "type": typ, "message": message }),
+        );
+    }
+
+    fn send_request(&self, method: &str, params: Value, pending: Pending) {
+        let n = self.next_request_id.fetch_add(1, Ordering::SeqCst);
+        let id = RequestId::from(format!("surfer-zed-{n}"));
+        // Registered before sending, so the response always finds it.
+        lock(&self.pending).insert(id.clone(), pending);
+        self.send(Request::new(id, method.to_owned(), params));
+    }
+
+    fn take_pending(&self, id: &RequestId) -> Option<Pending> {
+        lock(&self.pending).remove(id)
+    }
+
+    fn show_url(&self, url: String) {
+        self.log_message(MessageType::INFO, &format!("Surfer viewer: {url}"));
+        if self.show_document {
+            let params = json!({ "uri": url, "external": true, "takeFocus": true });
+            self.send_request("window/showDocument", params, Pending::ShowDocument { url });
+        } else {
+            self.show_url_manually(&url);
+        }
+    }
+
+    fn show_url_manually(&self, url: &str) {
+        self.show_message(
+            MessageType::INFO,
+            &format!("Surfer viewer: open {url} in your browser"),
+        );
+    }
+
+    fn log_pushed(&self, name: &str) {
+        self.log_message(
+            MessageType::INFO,
+            &format!("Surfer viewer: loaded {name} in the open viewer tab"),
+        );
+    }
+}
+
+/// Runs `job` on a short-lived worker thread, so the LSP main loop never waits
+/// for a browser tab's acknowledgement (up to [`crate::viewer::ACK_TIMEOUT`])
+/// or for another surfer-zed instance. If no thread can be spawned the job
+/// runs inline; its waits are bounded by those timeouts (a few seconds).
+fn run_worker<F: FnOnce() + Send + 'static>(name: &str, job: F) {
+    let slot = Arc::new(Mutex::new(Some(job)));
+    let theirs = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let job = lock(&theirs).take();
+            if let Some(job) = job {
+                job();
+            }
+        });
+    if let Err(e) = spawned {
+        log(&format!(
+            "cannot spawn a worker thread ({e}); running inline"
+        ));
+        let job = lock(&slot).take();
+        if let Some(job) = job {
+            job();
+        }
+    }
+}
+
+/// Opens `path` through the surfer-zed instance owning `port` (delegate
+/// mode). Runs on a worker thread: the owner waits for the viewer tab's
+/// acknowledgement before it answers.
+fn delegated_open(out: &Outbox, port: u16, token: &str, session: &str, base: &str, path: &Path) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let refused = |e: String| {
+        out.show_message(
+            MessageType::ERROR,
+            &format!(
+                "Surfer: the surfer-zed server on port {port} refused {}: {e}",
+                path.display()
+            ),
+        );
+    };
+    match instance::delegate_open(port, token, session, path) {
+        Ok(Some(opened)) if opened.pushed => out.log_pushed(&name),
+        Ok(Some(opened)) => out.show_url(format!("{base}{}", opened.url)),
+        Ok(None) => {
+            // The owner is an older (0.1.x) server without `POST open`.
+            log(&format!(
+                "the surfer-zed server on port {port} has no /open route; registering instead"
+            ));
+            match instance::delegate_register(port, token, session, path) {
+                Ok(url) => out.show_url(format!("{base}{url}")),
+                Err(e) => refused(e),
+            }
+        }
+        Err(e) => refused(e),
+    }
+}
+
 struct Server<'a> {
     conn: &'a Connection,
+    out: Outbox,
     state: Arc<AppState>,
     config: Config,
     env: Environment,
     bound: Option<Bound>,
-    show_document: bool,
-    pending: HashMap<RequestId, Pending>,
-    next_request_id: i32,
+    /// Id of this LSP session: its viewer tab only receives its own files,
+    /// also when several sessions share one HTTP server.
+    session: String,
     recent_opens: Debounce,
     /// Length (UTF-16 code units) of the first line of each open waveform
     /// document, by URI: the range of the "Open in Surfer" document link.
@@ -244,13 +393,12 @@ impl<'a> Server<'a> {
         state.set_surver_settings(init.config.surver, init.config.surver_threshold_mb);
         let mut server = Self {
             conn,
+            out: Outbox::new(conn, init.show_document),
             state,
             config: init.config,
             env,
             bound: None,
-            show_document: init.show_document,
-            pending: HashMap::new(),
-            next_request_id: 1,
+            session: generate_token()[..16].to_owned(),
             recent_opens: Debounce::default(),
             first_line_lens: HashMap::new(),
             shutdown_requested: false,
@@ -291,36 +439,15 @@ impl<'a> Server<'a> {
     // ---- outgoing messages -------------------------------------------------
 
     fn send(&self, msg: impl Into<Message>) {
-        if self.conn.sender.send(msg.into()).is_err() {
-            log("client channel closed; dropping message");
-        }
-    }
-
-    fn notify(&self, method: &str, params: Value) {
-        self.send(Notification::new(method.to_owned(), params));
+        self.out.send(msg);
     }
 
     fn show_message(&self, typ: MessageType, message: &str) {
-        log(message);
-        self.notify(
-            "window/showMessage",
-            json!({ "type": typ, "message": message }),
-        );
+        self.out.show_message(typ, message);
     }
 
     fn log_message(&self, typ: MessageType, message: &str) {
-        log(message);
-        self.notify(
-            "window/logMessage",
-            json!({ "type": typ, "message": message }),
-        );
-    }
-
-    fn send_request(&mut self, method: &str, params: Value, pending: Pending) {
-        let id = RequestId::from(format!("surfer-zed-{}", self.next_request_id));
-        self.next_request_id += 1;
-        self.pending.insert(id.clone(), pending);
-        self.send(Request::new(id, method.to_owned(), params));
+        self.out.log_message(typ, message);
     }
 
     fn respond(&self, id: RequestId, result: Value) {
@@ -395,7 +522,7 @@ impl<'a> Server<'a> {
     }
 
     fn on_response(&mut self, resp: Response) {
-        let Some(pending) = self.pending.remove(&resp.id) else {
+        let Some(pending) = self.out.take_pending(&resp.id) else {
             log(&format!("ignoring response to unknown request {}", resp.id));
             return;
         };
@@ -412,7 +539,7 @@ impl<'a> Server<'a> {
                     }
                 };
                 if !ok {
-                    self.show_url_manually(&url);
+                    self.out.show_url_manually(&url);
                 }
             }
         }
@@ -658,17 +785,34 @@ impl<'a> Server<'a> {
         }
     }
 
+    /// Opens `path` in the browser viewer: pushed into this session's open
+    /// viewer tab if it acknowledges in time, otherwise in a new tab. The LSP
+    /// thread never waits for the tab or for surver: the acknowledgement is
+    /// awaited on a worker thread, and the tab resolves the file source itself.
     fn open_browser(&mut self, path: &Path) {
         match self.ensure_endpoint() {
-            Ok(Endpoint::Own) => match self.state.open_file(path) {
-                Ok(opened) if opened.pushed => self.log_pushed(&opened.name),
+            Ok(Endpoint::Own) => match self.state.open_file(path, Some(&self.session)) {
                 Ok(opened) => {
                     let url = format!(
                         "{}{}",
                         self.own_base_or_local(),
-                        self.state.viewer_path(&opened.id)
+                        self.state.viewer_path(&opened.id, Some(&self.session))
                     );
-                    self.show_url(url);
+                    let Some(seq) = opened.pushed else {
+                        self.out.show_url(url);
+                        return;
+                    };
+                    let state = Arc::clone(&self.state);
+                    let out = self.out.clone();
+                    let session = self.session.clone();
+                    run_worker("surfer-zed-push", move || {
+                        if state.confirm_push(&session, seq) {
+                            out.log_pushed(&opened.name);
+                        } else {
+                            log("the viewer tab did not acknowledge the file; opening a new tab");
+                            out.show_url(url);
+                        }
+                    });
                 }
                 Err(e) => self.show_message(
                     MessageType::ERROR,
@@ -677,33 +821,16 @@ impl<'a> Server<'a> {
             },
             Ok(Endpoint::Delegate { token, base }) => {
                 let port = self.delegate_port();
-                match instance::delegate_open(port, &token, path) {
-                    Ok(opened) if opened.pushed => {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        self.log_pushed(&name);
-                    }
-                    Ok(opened) => {
-                        let base = base.unwrap_or_else(|| self.own_base_or_local());
-                        self.show_url(format!("{base}{}", opened.url));
-                    }
-                    Err(e) => self.show_message(
-                        MessageType::ERROR,
-                        &format!(
-                            "Surfer: the surfer-zed server on port {port} refused {}: {e}",
-                            path.display()
-                        ),
-                    ),
-                }
+                let base = base.unwrap_or_else(|| self.own_base_or_local());
+                let out = self.out.clone();
+                let session = self.session.clone();
+                let path = path.to_owned();
+                run_worker("surfer-zed-delegate", move || {
+                    delegated_open(&out, port, &token, &session, &base, &path);
+                });
             }
             Err(e) => self.show_message(MessageType::ERROR, &e),
         }
-    }
-
-    fn log_pushed(&self, name: &str) {
-        self.log_message(
-            MessageType::INFO,
-            &format!("Surfer viewer: loaded {name} in the open viewer tab"),
-        );
     }
 
     /// Registers `path` (without opening it) and returns the absolute viewer
@@ -720,11 +847,16 @@ impl<'a> Server<'a> {
                 Ok(format!(
                     "{}{}",
                     self.own_base_or_local(),
-                    self.state.viewer_path(&id)
+                    self.state.viewer_path(&id, Some(&self.session))
                 ))
             }
             Endpoint::Delegate { token, base } => {
-                let url = instance::delegate_register(self.delegate_port(), &token, &canonical)?;
+                let url = instance::delegate_register(
+                    self.delegate_port(),
+                    &token,
+                    &self.session,
+                    &canonical,
+                )?;
                 let base = base.unwrap_or_else(|| self.own_base_or_local());
                 Ok(format!("{base}{url}"))
             }
@@ -761,9 +893,12 @@ impl<'a> Server<'a> {
 
     fn show_index(&mut self) {
         let (index_path, base) = match self.ensure_endpoint() {
-            Ok(Endpoint::Own) => (self.state.index_path(), self.own_base_or_local()),
+            Ok(Endpoint::Own) => (
+                self.state.index_path(Some(&self.session)),
+                self.own_base_or_local(),
+            ),
             Ok(Endpoint::Delegate { token, base }) => (
-                format!("/{token}/"),
+                format!("/{token}/?s={}", self.session),
                 base.unwrap_or_else(|| self.own_base_or_local()),
             ),
             Err(e) => {
@@ -771,7 +906,7 @@ impl<'a> Server<'a> {
                 return;
             }
         };
-        self.show_url(format!("{base}{index_path}"));
+        self.out.show_url(format!("{base}{index_path}"));
     }
 
     /// Port of the instance we delegate to (we do not own a listener then).
@@ -787,23 +922,6 @@ impl<'a> Server<'a> {
             Some(bound) => bound.base_url(),
             None => format!("http://localhost:{}", self.delegate_port()),
         }
-    }
-
-    fn show_url(&mut self, url: String) {
-        self.log_message(MessageType::INFO, &format!("Surfer viewer: {url}"));
-        if self.show_document {
-            let params = json!({ "uri": url, "external": true, "takeFocus": true });
-            self.send_request("window/showDocument", params, Pending::ShowDocument { url });
-        } else {
-            self.show_url_manually(&url);
-        }
-    }
-
-    fn show_url_manually(&self, url: &str) {
-        self.show_message(
-            MessageType::INFO,
-            &format!("Surfer viewer: open {url} in your browser"),
-        );
     }
 }
 
@@ -825,9 +943,11 @@ fn describe_listening(bound: &Bound) -> String {
             ));
         }
         (None, Some(_)) => text.push_str(" only (direct bind failed, localhost only)"),
-        _ if plan.forward_mode => text.push_str(
-            " only, forward mode (add \"port_forwards\" for this port to your Zed SSH connection)",
-        ),
+        _ if plan.forward_mode => text.push_str(&format!(
+            " only (forward mode). To reach the viewer from your machine, add \
+             \"port_forwards\": [{{\"local_port\": {port}, \"remote_port\": {port}}}] to this \
+             SSH connection in your Zed settings (\"ssh_connections\")"
+        )),
         _ => {}
     }
     if plan.explicit_port {
@@ -996,6 +1116,31 @@ mod tests {
             "SSH session detected (SSH_CONNECTION, server address 192.168.1.20) -> listening on 127.0.0.1:8911 and 192.168.1.20:8911, direct access"
         ), "{text}");
         assert!(text.contains("http://192.168.1.20:8911/..."));
+        assert!(!text.contains("port_forwards"));
+        bound.stop();
+
+        // Default (forward mode): localhost only, and the log says which port
+        // forward the SSH connection needs.
+        let plan = env::plan(&ssh, None, Config::default().remote_access);
+        assert!(plan.forward_mode);
+        let loopback =
+            HttpServer::start(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::clone(&state)).unwrap();
+        let bound = Bound {
+            plan,
+            loopback,
+            direct: None,
+            url_host: "localhost".into(),
+        };
+        let text = describe_listening(&bound);
+        assert!(
+            text.contains("127.0.0.1:8911 only (forward mode)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""port_forwards": [{"local_port": 8911, "remote_port": 8911}]"#),
+            "{text}"
+        );
+        assert!(text.contains("http://localhost:8911/..."));
         bound.stop();
     }
 
@@ -1081,6 +1226,68 @@ mod tests {
         client.receiver.try_iter().collect()
     }
 
+    /// Collects messages until one matches `pred` (worker threads send
+    /// asynchronously); panics after `timeout`.
+    fn wait_for(
+        client: &Connection,
+        timeout: Duration,
+        pred: impl Fn(&Message) -> bool,
+    ) -> Vec<Message> {
+        let deadline = Instant::now() + timeout;
+        let mut msgs = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match client.receiver.recv_timeout(left) {
+                Ok(m) => {
+                    let done = pred(&m);
+                    msgs.push(m);
+                    if done {
+                        return msgs;
+                    }
+                }
+                Err(_) => panic!("timed out; got {msgs:?}"),
+            }
+        }
+    }
+
+    fn is_show_document(m: &Message) -> bool {
+        matches!(m, Message::Request(r) if r.method == "window/showDocument")
+    }
+
+    fn is_pushed_log(m: &Message, name: &str) -> bool {
+        matches!(m, Message::Notification(n)
+            if n.params["message"].as_str().is_some_and(|t|
+                t.contains(&format!("loaded {name} in the open viewer tab"))))
+    }
+
+    /// A viewer tab of `session`: polls once and acknowledges what it gets.
+    fn spawn_tab(
+        state: &Arc<AppState>,
+        session: &str,
+        client: &str,
+    ) -> std::thread::JoinHandle<Option<crate::viewer::Command>> {
+        let state = Arc::clone(state);
+        let (session, client) = (session.to_owned(), client.to_owned());
+        std::thread::spawn(move || {
+            let cmd = state.hub.poll(
+                &session,
+                &client,
+                state.hub.current_seq(),
+                Duration::from_secs(10),
+            )?;
+            assert!(state.hub.ack(&session, &client, cmd.seq));
+            Some(cmd)
+        })
+    }
+
+    fn wait_live(state: &AppState, session: &str) {
+        let t0 = Instant::now();
+        while !state.hub.has_live_viewer(session) {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn show_document_urls(msgs: &[Message]) -> Vec<String> {
         msgs.iter()
             .filter_map(|m| match m {
@@ -1105,9 +1312,13 @@ mod tests {
 
     /// A server bound to a free port, plus the client side of the connection.
     fn test_server(conn: &Connection) -> Server<'_> {
+        test_server_on(conn, free_port())
+    }
+
+    fn test_server_on(conn: &Connection, port: u16) -> Server<'_> {
         let init = InitInfo::parse(&json!({
             "capabilities": { "window": { "showDocument": { "support": true } } },
-            "initializationOptions": { "port": free_port() }
+            "initializationOptions": { "port": port }
         }));
         Server::new(conn, init, Environment::detect(|_| None))
     }
@@ -1149,9 +1360,10 @@ mod tests {
         assert_eq!(
             target,
             format!(
-                "{}/{}/viewer?open={id}",
+                "{}/{}/viewer?s={}&open={id}",
                 server.own_base_or_local(),
-                server.state.token
+                server.state.token,
+                server.session
             )
         );
 
@@ -1175,39 +1387,187 @@ mod tests {
     }
 
     #[test]
-    fn open_pushes_to_a_live_viewer_else_shows_the_viewer_url() {
+    fn open_pushes_to_an_acknowledging_viewer_else_opens_a_tab() {
         let (conn, client) = Connection::memory();
         let mut server = test_server(&conn);
         let vcd = test_vcd("open.vcd");
+        let session = server.session.clone();
+        let state = Arc::clone(&server.state);
         let _ = drain(&client);
 
-        // No viewer tab yet: a new one is opened.
+        // No viewer tab yet: a new one is opened, for this session.
         server.open(&vcd);
         let msgs = drain(&client);
         let urls = show_document_urls(&msgs);
         assert_eq!(urls.len(), 1, "{msgs:?}");
-        let id = server.state.registry.all()[0].0.clone();
-        assert!(urls[0].ends_with(&format!("/{}/viewer?open={id}", server.state.token)));
-        assert_eq!(server.state.hub.current_seq(), 0);
+        let id = state.registry.all()[0].0.clone();
+        assert!(urls[0].ends_with(&format!("/{}/viewer?s={session}&open={id}", state.token)));
+        assert_eq!(state.hub.current_seq(), 0);
 
-        // A viewer tab polls: the file is pushed, no new tab.
-        assert!(server
-            .state
-            .hub
-            .poll("tab", 0, Duration::from_millis(5))
-            .is_none());
+        // A viewer tab polls and acknowledges: the file is pushed, no new tab.
+        let tab = spawn_tab(&state, &session, "tab");
+        wait_live(&state, &session);
+        let t0 = Instant::now();
         server.open(&vcd);
-        let msgs = drain(&client);
+        // The LSP thread does not wait for the acknowledgement.
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        let msgs = wait_for(&client, Duration::from_secs(5), |m| {
+            is_pushed_log(m, "open.vcd") || is_show_document(m)
+        });
         assert!(show_document_urls(&msgs).is_empty(), "{msgs:?}");
-        assert!(msgs.iter().any(|m| matches!(m, Message::Notification(n)
-            if n.params["message"].as_str().is_some_and(|t|
-                t.contains("loaded open.vcd in the open viewer tab")))));
-        let cmd = server
-            .state
-            .hub
-            .poll("tab", 0, Duration::from_millis(5))
-            .unwrap();
-        assert_eq!(cmd.name, "open.vcd");
+        let cmd = tab.join().unwrap().unwrap();
+        assert_eq!(
+            (cmd.id.as_str(), cmd.name.as_str()),
+            (id.as_str(), "open.vcd")
+        );
+
+        // The tab was closed (it polled recently but never answers again):
+        // after the acknowledgement timeout a new tab is opened instead.
+        let t0 = Instant::now();
+        server.open(&vcd);
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        let msgs = wait_for(&client, Duration::from_secs(10), is_show_document);
+        assert!(
+            !msgs.iter().any(|m| is_pushed_log(m, "open.vcd")),
+            "{msgs:?}"
+        );
+        assert!(t0.elapsed() >= crate::viewer::ACK_TIMEOUT);
+        // ...and the next open does not wait for the dead tab again.
+        let t0 = Instant::now();
+        server.open(&vcd);
+        let _ = wait_for(&client, Duration::from_secs(5), is_show_document);
+        assert!(t0.elapsed() < Duration::from_secs(1));
         server.cleanup();
+    }
+
+    #[test]
+    fn open_does_not_start_surver_on_the_lsp_thread() {
+        let (conn, client) = Connection::memory();
+        let mut server = test_server(&conn);
+        server
+            .state
+            .set_surver_settings(crate::config::SurverMode::Always, 0);
+        let vcd = test_vcd("big.vcd");
+        let session = server.session.clone();
+        let state = Arc::clone(&server.state);
+        let _ = drain(&client);
+        let tab = spawn_tab(&state, &session, "tab");
+        wait_live(&state, &session);
+        server.open(&vcd);
+        let _ = wait_for(&client, Duration::from_secs(5), |m| {
+            is_pushed_log(m, "big.vcd")
+        });
+        // Only the file id was pushed; surver starts when the tab asks for the source.
+        assert!(tab.join().unwrap().is_some());
+        assert!(!state.surver.is_tracked(&state.registry.all()[0].0));
+        server.cleanup();
+    }
+
+    /// Two LSP sessions share one HTTP server (the second delegates to the
+    /// first): neither pushes files into the other's viewer tab.
+    #[test]
+    fn sessions_sharing_a_server_keep_their_own_tabs() {
+        let port = free_port();
+        let (conn_a, client_a) = Connection::memory();
+        let (conn_b, client_b) = Connection::memory();
+        let mut owner = test_server_on(&conn_a, port);
+        let mut delegate = test_server_on(&conn_b, port);
+        assert!(owner.bound.is_some());
+        assert!(delegate.bound.is_none());
+        assert_ne!(owner.session, delegate.session);
+        let state = Arc::clone(&owner.state);
+        let vcd_a = test_vcd("a.vcd");
+        let vcd_b = test_vcd("b.vcd");
+        let _ = drain(&client_a);
+        let _ = drain(&client_b);
+
+        // The owner's tab is open.
+        let owner_tab = spawn_tab(&state, &owner.session, "owner-tab");
+        wait_live(&state, &owner.session);
+
+        // The delegate has no tab yet: it opens its own one (its session in
+        // the URL) instead of using the owner's tab.
+        delegate.open(&vcd_b);
+        let msgs = wait_for(&client_b, Duration::from_secs(5), is_show_document);
+        let urls = show_document_urls(&msgs);
+        assert_eq!(urls.len(), 1, "{msgs:?}");
+        assert!(
+            urls[0].contains(&format!(
+                "/{}/viewer?s={}&open=",
+                state.token, delegate.session
+            )),
+            "{}",
+            urls[0]
+        );
+        assert_eq!(state.hub.current_seq(), 0, "pushed into the owner's tab");
+
+        // The delegate's tab opens and polls the owner's server: the next
+        // file goes there, and the owner's tab still gets nothing.
+        let delegate_tab = spawn_tab(&state, &delegate.session, "delegate-tab");
+        wait_live(&state, &delegate.session);
+        delegate.open(&vcd_b);
+        let _ = wait_for(&client_b, Duration::from_secs(5), |m| {
+            is_pushed_log(m, "b.vcd")
+        });
+        assert_eq!(delegate_tab.join().unwrap().unwrap().name, "b.vcd");
+
+        // The owner's own open lands in the owner's tab only.
+        owner.open(&vcd_a);
+        let _ = wait_for(&client_a, Duration::from_secs(5), |m| {
+            is_pushed_log(m, "a.vcd")
+        });
+        assert_eq!(owner_tab.join().unwrap().unwrap().name, "a.vcd");
+
+        // Document links of the delegate point to its own session too.
+        let target = delegate.viewer_link_target(&vcd_b).unwrap();
+        assert!(target.contains(&format!("viewer?s={}&open=", delegate.session)));
+        delegate.cleanup();
+        owner.cleanup();
+    }
+
+    /// An owner that predates `POST open` (0.1.x) gets `POST register`, and
+    /// its `view/<id>` URL is opened.
+    #[test]
+    fn delegation_to_an_old_owner_falls_back_to_register() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let old_owner = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let request = server.recv().unwrap();
+                seen.push(request.url().to_owned());
+                let response = if request.url().starts_with("/tok/register") {
+                    tiny_http::Response::from_string(r#"{"id":"abc","url":"/tok/view/abc"}"#)
+                } else {
+                    tiny_http::Response::from_string("404 Not Found").with_status_code(404)
+                };
+                request.respond(response).unwrap();
+            }
+            seen
+        });
+        let (conn, client) = Connection::memory();
+        let out = Outbox::new(&conn, true);
+        delegated_open(
+            &out,
+            port,
+            "tok",
+            "sess",
+            &format!("http://localhost:{port}"),
+            Path::new("/x/old.vcd"),
+        );
+        let msgs = wait_for(&client, Duration::from_secs(5), is_show_document);
+        assert_eq!(
+            show_document_urls(&msgs),
+            vec![format!("http://localhost:{port}/tok/view/abc")]
+        );
+        assert_eq!(
+            old_owner.join().unwrap(),
+            vec![
+                "/tok/open?s=sess".to_owned(),
+                "/tok/register?s=sess".to_owned()
+            ]
+        );
+        // The pending showDocument request is tracked for its response.
+        assert_eq!(lock(&out.pending).len(), 1);
     }
 }

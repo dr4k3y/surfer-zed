@@ -157,26 +157,28 @@ pub struct Plan {
 }
 
 /// Computes the listen plan. An explicit `port` always wins over the defaults.
+///
+/// SSH sessions are served on 127.0.0.1 only unless `remote_access` is
+/// [`RemoteAccess::Direct`] (opt-in) and the server address of the SSH
+/// connection is known and not a loopback/unspecified address.
 pub fn plan(env: &Environment, port: Option<u16>, access: RemoteAccess) -> Plan {
     let default_port = match env {
         Environment::Local => PORT_LOCAL,
         Environment::Wsl { .. } | Environment::Ssh { .. } => PORT_REMOTE,
     };
     let (direct, forward_mode) = match env {
+        // SSH to this very machine: the browser reaches us via localhost anyway.
         Environment::Ssh {
             server: Some(server),
             ..
-        } if access == RemoteAccess::Direct
-            && !server.ip.is_loopback()
-            && !server.ip.is_unspecified() =>
-        {
+        } if server.ip.is_loopback() => (None, false),
+        Environment::Ssh {
+            server: Some(server),
+            ..
+        } if access == RemoteAccess::Direct && !server.ip.is_unspecified() => {
             (Some(server.clone()), false)
         }
-        // Loopback server address: the client reaches us via localhost anyway.
-        Environment::Ssh {
-            server: Some(server),
-            ..
-        } if access == RemoteAccess::Direct => (None, !server.ip.is_loopback()),
+        // Forward mode (the default), or direct access without a usable address.
         Environment::Ssh { .. } => (None, true),
         _ => (None, false),
     };
@@ -192,6 +194,7 @@ pub fn plan(env: &Environment, port: Option<u16>, access: RemoteAccess) -> Plan 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     fn env_of(vars: &[(&str, &str)]) -> Environment {
         Environment::detect(|k| {
@@ -292,37 +295,48 @@ mod tests {
 
     #[test]
     fn plans_for_each_environment() {
-        let p = plan(&Environment::Local, None, RemoteAccess::Direct);
+        let p = plan(&Environment::Local, None, RemoteAccess::Forward);
         assert_eq!(
             (p.port, p.direct.clone(), p.forward_mode),
             (8910, None, false)
         );
+        // remote_access is irrelevant outside SSH sessions.
+        let p = plan(&Environment::Local, None, RemoteAccess::Direct);
+        assert_eq!((p.direct.clone(), p.forward_mode), (None, false));
 
         let wsl = env_of(&[("WSL_DISTRO_NAME", "Ubuntu")]);
-        let p = plan(&wsl, None, RemoteAccess::Direct);
+        let p = plan(&wsl, None, RemoteAccess::Forward);
         assert_eq!((p.port, p.direct.clone()), (8911, None));
         assert!(!p.forward_mode);
 
         let ssh = env_of(&[("SSH_CONNECTION", "10.0.0.2 4000 10.0.0.9 22")]);
+        // Default (forward): loopback only.
+        let p = plan(&ssh, None, Config::default().remote_access);
+        assert_eq!(
+            (p.port, p.direct.clone(), p.forward_mode),
+            (8911, None, true)
+        );
+        assert!(p.environment.contains("SSH_CONNECTION"));
+        assert!(p.environment.contains("10.0.0.9"));
+
+        // Direct access is opt-in.
         let p = plan(&ssh, None, RemoteAccess::Direct);
         assert_eq!(p.port, 8911);
         assert_eq!(p.direct, Some(addr("10.0.0.9")));
         assert!(!p.forward_mode);
-        assert!(p.environment.contains("SSH_CONNECTION"));
-        assert!(p.environment.contains("10.0.0.9"));
 
-        let p = plan(&ssh, None, RemoteAccess::Forward);
-        assert_eq!(
-            (p.port, p.direct.clone(), p.forward_mode),
-            (8911, None, true)
-        );
-
+        // Server address unknown: direct access is impossible.
         let unknown = env_of(&[("SSH_CLIENT", "10.0.0.2 4000 22")]);
-        let p = plan(&unknown, None, RemoteAccess::Direct);
-        assert_eq!(
-            (p.port, p.direct.clone(), p.forward_mode),
-            (8911, None, true)
-        );
+        for access in [RemoteAccess::Direct, RemoteAccess::Forward] {
+            let p = plan(&unknown, None, access);
+            assert_eq!(
+                (p.port, p.direct.clone(), p.forward_mode),
+                (8911, None, true)
+            );
+        }
+        let unspecified = env_of(&[("SSH_CONNECTION", "10.0.0.2 4000 0.0.0.0 22")]);
+        let p = plan(&unspecified, None, RemoteAccess::Direct);
+        assert_eq!((p.direct.clone(), p.forward_mode), (None, true));
     }
 
     #[test]
@@ -332,8 +346,13 @@ mod tests {
         assert_eq!(p.port, 9999);
         assert!(p.explicit_port);
         assert_eq!(p.direct, Some(addr("10.0.0.9")));
+        let p = plan(&ssh, Some(9999), RemoteAccess::Forward);
         assert_eq!(
-            plan(&Environment::Local, Some(1234), RemoteAccess::Direct).port,
+            (p.port, p.direct.clone(), p.forward_mode),
+            (9999, None, true)
+        );
+        assert_eq!(
+            plan(&Environment::Local, Some(1234), RemoteAccess::Forward).port,
             1234
         );
     }
@@ -341,8 +360,10 @@ mod tests {
     #[test]
     fn loopback_server_address_is_not_direct() {
         let ssh = env_of(&[("SSH_CONNECTION", "127.0.0.1 4000 127.0.0.1 22")]);
-        let p = plan(&ssh, None, RemoteAccess::Direct);
-        assert_eq!(p.direct, None);
-        assert!(!p.forward_mode);
+        for access in [RemoteAccess::Direct, RemoteAccess::Forward] {
+            let p = plan(&ssh, None, access);
+            assert_eq!(p.direct, None);
+            assert!(!p.forward_mode);
+        }
     }
 }

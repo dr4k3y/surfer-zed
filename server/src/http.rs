@@ -21,14 +21,18 @@ use serde_json::json;
 
 use crate::config::SurverMode;
 use crate::registry::{scan_workspace, Registry};
-use crate::surver::{ProxyResponse, SurverManager};
+use crate::surver::{EnsureError, ProxyError, ProxyResponse, SurverManager};
 use crate::viewer::{self, ViewerHub};
 
 pub const APP_NAME: &str = "surfer-zed";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Maximum accepted request body (only used by `/register` and `/open`).
+/// Maximum accepted request body (only used by `/register`, `/open` and `/ack`).
 const MAX_BODY: u64 = 64 * 1024;
+
+/// How long `GET source/<id>` waits for a starting surver before answering
+/// 202 ("still preparing"); the viewer page then asks again.
+pub const SOURCE_WAIT: Duration = Duration::from_secs(3);
 
 /// Embedded Surfer web build. The folder may be missing (fresh clone); then
 /// [`assets_available`] returns false and an explanatory page is served.
@@ -50,7 +54,7 @@ pub struct AppState {
     pub roots: RwLock<Vec<PathBuf>>,
     /// Origin the browser should use (`http://host:port`), set once bound.
     url_base: RwLock<String>,
-    /// The single viewer tab: commands pushed to it and its liveness.
+    /// The viewer tab of each LSP session: commands pushed to it and its liveness.
     pub hub: ViewerHub,
     /// Embedded surver instances for large files.
     pub surver: Arc<SurverManager>,
@@ -58,6 +62,10 @@ pub struct AppState {
     surver_settings: RwLock<(SurverMode, u64)>,
     /// Maximum duration of one `/events` long poll (shortened in tests).
     pub poll_timeout: Duration,
+    /// How long a push waits for the viewer tab's acknowledgement.
+    pub ack_timeout: Duration,
+    /// How long `source/<id>` waits for a starting surver.
+    pub source_wait: Duration,
 }
 
 /// Outcome of [`AppState::open_file`].
@@ -66,16 +74,19 @@ pub struct Opened {
     pub id: String,
     /// File name (for messages).
     pub name: String,
-    /// True if the file was sent to an already open viewer tab.
-    pub pushed: bool,
+    /// Sequence number of the command pushed to the session's live viewer
+    /// tab, if there is one. The push only counts once the tab acknowledged
+    /// it ([`AppState::confirm_push`]); otherwise the caller opens a new tab.
+    pub pushed: Option<u64>,
 }
 
 /// What the viewer loads for a registered file (`GET /<token>/source/<id>`).
 #[derive(Debug, PartialEq, Eq)]
-pub struct Source {
-    pub name: String,
-    /// Path relative to the origin.
-    pub url: String,
+pub enum Source {
+    /// Load this URL (path relative to the origin).
+    Ready { name: String, url: String },
+    /// surver is still parsing the file; ask again.
+    Pending { name: String },
 }
 
 /// Decides whether a file of `size` bytes is served through surver.
@@ -101,6 +112,8 @@ impl AppState {
                 crate::config::DEFAULT_SURVER_THRESHOLD_MB,
             )),
             poll_timeout: viewer::POLL_TIMEOUT,
+            ack_timeout: viewer::ACK_TIMEOUT,
+            source_wait: SOURCE_WAIT,
         }
     }
 
@@ -119,8 +132,13 @@ impl AppState {
     }
 
     /// Decides how the registered file `id` is served: plain download or
-    /// through surver (large files, depending on the settings). A surver that
-    /// fails to start falls back to the plain download.
+    /// through surver (large files, depending on the settings).
+    ///
+    /// While surver is still parsing the file this returns [`Source::Pending`]
+    /// and the viewer asks again: the plain file is only used if surver
+    /// *fails*, never because it is slow (a slow start must not make the
+    /// browser download a huge file). No duplicate surver is started for
+    /// repeated requests.
     pub fn source_for(&self, id: &str) -> Result<Source, String> {
         let path = self
             .registry
@@ -132,14 +150,15 @@ impl AppState {
         let name = file_name_of(&path);
         let (mode, threshold_mb) = self.surver_settings();
         if wants_surver(mode, threshold_mb, size) {
-            match self.surver.ensure(id, &path) {
-                Ok(()) => {
-                    return Ok(Source {
+            match self.surver.ensure(id, &path, self.source_wait) {
+                Ok(key) => {
+                    return Ok(Source::Ready {
                         name,
-                        url: format!("/{}/surver/{id}", self.token),
+                        url: format!("/{}/surver/{id}/{key}", self.token),
                     });
                 }
-                Err(e) => eprintln!(
+                Err(EnsureError::Starting) => return Ok(Source::Pending { name }),
+                Err(EnsureError::Failed(e)) => eprintln!(
                     "[surfer-zed] surver could not start for {} ({e}); serving the plain file",
                     path.display()
                 ),
@@ -147,25 +166,28 @@ impl AppState {
         }
         // Only [A-Za-z0-9%._-] remain after encoding: safe in URLs and JS strings.
         let encoded = utf8_percent_encode(&name, FILE_NAME_ENCODE_SET);
-        Ok(Source {
+        Ok(Source::Ready {
             url: format!("/{}/files/{id}/{encoded}", self.token),
             name,
         })
     }
 
-    /// Registers `path` and, if a viewer tab is open, tells it to load the
-    /// file ([`Opened::pushed`]). Otherwise the caller opens a new tab.
-    pub fn open_file(&self, path: &Path) -> Result<Opened, String> {
+    /// Registers `path` and, if a viewer tab of `session` is open, tells it to
+    /// load the file ([`Opened::pushed`]). Fast: neither surver nor the
+    /// acknowledgement is waited for (the tab resolves `source/<id>` itself).
+    /// Without a session nothing is pushed.
+    pub fn open_file(&self, path: &Path, session: Option<&str>) -> Result<Opened, String> {
         let (id, canonical) = self.registry.register(path).map_err(|e| e.to_string())?;
         let name = file_name_of(&canonical);
-        let pushed = if self.hub.has_live_viewer() {
-            let source = self.source_for(&id)?;
-            self.hub.push(&source.name, &source.url);
-            true
-        } else {
-            false
-        };
+        let pushed = session.and_then(|s| self.hub.push_if_live(s, &id, &name));
         Ok(Opened { id, name, pushed })
+    }
+
+    /// Waits (up to `ack_timeout`) until the viewer tab of `session`
+    /// acknowledged the pushed command `seq`. False means the tab is gone and
+    /// the caller should open a new one.
+    pub fn confirm_push(&self, session: &str, seq: u64) -> bool {
+        self.hub.wait_ack(session, seq, self.ack_timeout)
     }
 
     pub fn set_url_base(&self, base: String) {
@@ -187,14 +209,22 @@ impl AppState {
         self.roots.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Path (without origin) of the viewer page that loads a registered id.
-    pub fn viewer_path(&self, id: &str) -> String {
-        format!("/{}/viewer?open={}", self.token, id)
+    /// Path (without origin) of the viewer page that loads a registered id
+    /// in the viewer tab of `session` (a standalone viewer without session).
+    pub fn viewer_path(&self, id: &str, session: Option<&str>) -> String {
+        match session {
+            Some(s) => format!("/{}/viewer?s={s}&open={id}", self.token),
+            None => format!("/{}/viewer?open={id}", self.token),
+        }
     }
 
-    /// Path (without origin) of the workspace index page.
-    pub fn index_path(&self) -> String {
-        format!("/{}/", self.token)
+    /// Path (without origin) of the workspace index page; its links open the
+    /// viewer tab of `session`.
+    pub fn index_path(&self, session: Option<&str>) -> String {
+        match session {
+            Some(s) => format!("/{}/?s={s}", self.token),
+            None => format!("/{}/", self.token),
+        }
     }
 }
 
@@ -311,18 +341,27 @@ pub fn route(state: &AppState, method: &str, url: &str, body: &[u8]) -> HttpResp
         .strip_prefix('/')
         .unwrap_or_default();
 
+    // `s` (LSP session id), if given, must be well formed.
+    let session = match query_param(url, "s").filter(|s| !s.is_empty()) {
+        Some(s) if viewer::valid_id(&s) => Some(s),
+        Some(_) => return HttpResponse::json(400, json!({ "error": "invalid session id" })),
+        None => None,
+    };
+    let session = session.as_deref();
+
     match (method, rest) {
-        (_, "") if is_get => index_page(state),
-        ("POST", "register") => register(state, body),
-        ("POST", "open") => open_route(state, body),
+        (_, "") if is_get => index_page(state, session),
+        ("POST", "register") => register(state, session, body),
+        ("POST", "open") => open_route(state, session, body),
+        ("POST", "ack") => ack_route(state, body),
         (_, "info") if is_get => {
             HttpResponse::json(200, json!({ "base": state.url_base(), "version": VERSION }))
         }
         (_, r) if is_get => {
             if r == "viewer" {
-                viewer_route(state, url)
+                viewer_route(state, session, url)
             } else if r == "events" {
-                events_route(state, url)
+                events_route(state, session, url)
             } else if let Some(id) = r.strip_prefix("source/") {
                 source_route(state, id)
             } else if let Some(r) = r.strip_prefix("surver/") {
@@ -355,8 +394,9 @@ fn unknown_link_page() -> HttpResponse {
          forward of a remote session could not bind it and the browser reached the wrong server.</p>\
          <ul>\
          <li>Local sessions use port 8910 by default, remote (SSH) and WSL sessions use 8911.</li>\
-         <li>In SSH sessions the server is reachable directly on the remote host by default \
-         (<code>remote_access: \"direct\"</code>).</li>\
+         <li>In SSH sessions add <code>\"port_forwards\": [{{\"local_port\": 8911, \"remote_port\": 8911}}]</code> \
+         to the SSH connection in your Zed settings, and make sure nothing else uses port 8911 \
+         on your machine.</li>\
          <li>Alternatively set the <code>port</code> initialization option explicitly, for example \
          to different values for different projects.</li>\
          </ul>\
@@ -401,7 +441,7 @@ fn page(title: &str, body: &str) -> String {
     )
 }
 
-fn index_page(state: &AppState) -> HttpResponse {
+fn index_page(state: &AppState, session: Option<&str>) -> HttpResponse {
     let roots = state.roots();
     let scanned = scan_workspace(&roots);
 
@@ -446,7 +486,7 @@ fn index_page(state: &AppState) -> HttpResponse {
         for (id, label) in &items {
             body.push_str(&format!(
                 "<li><a href=\"{}\">{}</a></li>",
-                html_escape(&state.viewer_path(id)),
+                html_escape(&state.viewer_path(id, session)),
                 html_escape(label)
             ));
         }
@@ -469,39 +509,46 @@ fn query_param(url: &str, key: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-/// Wrapper page with the single viewer tab (see [`viewer::viewer_page`]).
-fn viewer_route(state: &AppState, url: &str) -> HttpResponse {
+/// Wrapper page of the viewer tab (see [`viewer::viewer_page`]).
+fn viewer_route(state: &AppState, session: Option<&str>, url: &str) -> HttpResponse {
     let open = query_param(url, "open").filter(|id| !id.is_empty());
+    let mut name = None;
     if let Some(id) = &open {
         // Ids are hex and registered; anything else is a stale or bogus link.
-        if state.registry.get(id).is_none() {
-            return HttpResponse::not_found();
+        match state.registry.get(id) {
+            Some(path) => name = Some(file_name_of(&path)),
+            None => return HttpResponse::not_found(),
         }
     }
-    let page = viewer::viewer_page(&state.token, open.as_deref(), state.hub.current_seq());
+    let page = viewer::viewer_page(
+        &state.token,
+        session,
+        open.as_deref(),
+        name.as_deref(),
+        state.hub.current_seq(),
+    );
     let mut resp = HttpResponse::html(200, page);
     resp.no_store = true;
     resp
 }
 
-/// Long poll for the viewer tab: 200 with the latest command or 204.
-fn events_route(state: &AppState, url: &str) -> HttpResponse {
+/// Long poll for the viewer tab of a session: 200 with the latest command
+/// (`{"seq","id","name"}`) or 204.
+fn events_route(state: &AppState, session: Option<&str>, url: &str) -> HttpResponse {
+    let Some(session) = session else {
+        return HttpResponse::json(400, json!({ "error": "missing session id" }));
+    };
     let client = query_param(url, "client").unwrap_or_default();
-    let valid = !client.is_empty()
-        && client.len() <= 64
-        && client
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !valid {
+    if !viewer::valid_id(&client) {
         return HttpResponse::json(400, json!({ "error": "invalid client id" }));
     }
     let after = query_param(url, "after")
         .and_then(|a| a.parse::<u64>().ok())
         .unwrap_or(0);
-    let mut resp = match state.hub.poll(&client, after, state.poll_timeout) {
+    let mut resp = match state.hub.poll(session, &client, after, state.poll_timeout) {
         Some(cmd) => HttpResponse::json(
             200,
-            json!({ "seq": cmd.seq, "name": cmd.name, "url": cmd.url }),
+            json!({ "seq": cmd.seq, "id": cmd.id, "name": cmd.name }),
         ),
         None => HttpResponse::bytes(204, "text/plain; charset=utf-8", &b""[..]),
     };
@@ -509,33 +556,72 @@ fn events_route(state: &AppState, url: &str) -> HttpResponse {
     resp
 }
 
+/// `POST ack` with `{"s": <session>, "client": <id>, "seq": <n>}`: the viewer
+/// tab received command `n`.
+fn ack_route(state: &AppState, body: &[u8]) -> HttpResponse {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let session = v.get("s").and_then(|s| s.as_str()).unwrap_or("");
+    let client = v.get("client").and_then(|c| c.as_str()).unwrap_or("");
+    let seq = v.get("seq").and_then(|n| n.as_u64());
+    match seq {
+        Some(seq) if viewer::valid_id(session) && viewer::valid_id(client) => {
+            let accepted = state.hub.ack(session, client, seq);
+            let mut resp = HttpResponse::json(200, json!({ "ok": accepted }));
+            resp.no_store = true;
+            resp
+        }
+        _ => HttpResponse::json(
+            400,
+            json!({ "error": "expected {\"s\", \"client\", \"seq\"}" }),
+        ),
+    }
+}
+
+/// `{"name","url"}` (200), or `{"name","pending":true}` (202) while surver
+/// is still preparing the file.
 fn source_route(state: &AppState, id: &str) -> HttpResponse {
     if state.registry.get(id).is_none() {
         return HttpResponse::not_found();
     }
-    match state.source_for(id) {
-        Ok(src) => {
-            let mut resp = HttpResponse::json(200, json!({ "name": src.name, "url": src.url }));
-            resp.no_store = true;
-            resp
+    let mut resp = match state.source_for(id) {
+        Ok(Source::Ready { name, url }) => {
+            HttpResponse::json(200, json!({ "name": name, "url": url }))
+        }
+        Ok(Source::Pending { name }) => {
+            HttpResponse::json(202, json!({ "name": name, "pending": true }))
         }
         Err(e) => HttpResponse::json(500, json!({ "error": e })),
-    }
+    };
+    resp.no_store = true;
+    resp
 }
 
 /// Reverse proxy to the surver instance of a registered file. `rest` is
-/// `<id>[/<path...>]`.
+/// `<id>/<version key>[/<path...>]`.
 fn surver_route(state: &AppState, rest: &str) -> HttpResponse {
-    let (id, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut parts = rest.splitn(3, '/');
+    let (id, key, sub) = (
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+    );
     let Some(path) = state.registry.get(id) else {
         return HttpResponse::not_found();
     };
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return HttpResponse::not_found();
+    }
     if sub.contains('\\') || sub.split('/').any(|s| s == ".." || s == ".") {
         return HttpResponse::not_found();
     }
-    match state.surver.proxy(id, &path, sub) {
+    match state.surver.proxy(id, key, &path, sub) {
         Ok(proxied) => proxy_response(proxied),
-        Err(e) => {
+        Err(ProxyError::Gone) => HttpResponse::bytes(
+            410,
+            "text/plain; charset=utf-8",
+            format!("{}", ProxyError::Gone).into_bytes(),
+        ),
+        Err(ProxyError::Unavailable(e)) => {
             eprintln!(
                 "[surfer-zed] surver proxy failed for {}: {e}",
                 path.display()
@@ -582,7 +668,7 @@ fn view_redirect(state: &AppState, id: &str) -> HttpResponse {
     if state.registry.get(id).is_none() {
         return HttpResponse::not_found();
     }
-    HttpResponse::redirect(state.viewer_path(id))
+    HttpResponse::redirect(state.viewer_path(id, None))
 }
 
 /// Content type for an asset path; JS and WASM are forced to the values
@@ -675,29 +761,44 @@ fn read_path(body: &[u8]) -> Result<PathBuf, HttpResponse> {
 }
 
 /// Registers a file without opening anything (used for document links and
-/// by older delegating instances).
-fn register(state: &AppState, body: &[u8]) -> HttpResponse {
+/// by older delegating instances). With `?s=<session>` the returned viewer URL
+/// belongs to that session.
+fn register(state: &AppState, session: Option<&str>, body: &[u8]) -> HttpResponse {
     let path = match read_path(body) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
     match state.registry.register(&path) {
-        Ok((id, _)) => HttpResponse::json(200, json!({ "id": id, "url": state.viewer_path(&id) })),
+        Ok((id, _)) => HttpResponse::json(
+            200,
+            json!({ "id": id, "url": state.viewer_path(&id, session) }),
+        ),
         Err(e) => HttpResponse::json(400, json!({ "error": e.to_string() })),
     }
 }
 
-/// Registers a file and pushes it to the open viewer tab, if there is one.
-fn open_route(state: &AppState, body: &[u8]) -> HttpResponse {
+/// `POST open?s=<session>` (body: absolute path), used by delegating
+/// instances: registers the file and pushes it to the viewer tab of that
+/// session if there is one; `pushed` is only true once the tab acknowledged it
+/// (waits at most `ack_timeout`). Without a session (0.2.0 delegates) nothing
+/// is pushed, so the caller opens its own tab and never lands in another
+/// session's tab. Never starts surver.
+fn open_route(state: &AppState, session: Option<&str>, body: &[u8]) -> HttpResponse {
     let path = match read_path(body) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    match state.open_file(&path) {
-        Ok(o) => HttpResponse::json(
-            200,
-            json!({ "id": o.id, "pushed": o.pushed, "url": state.viewer_path(&o.id) }),
-        ),
+    match state.open_file(&path, session) {
+        Ok(o) => {
+            let pushed = match (session, o.pushed) {
+                (Some(s), Some(seq)) => state.confirm_push(s, seq),
+                _ => false,
+            };
+            HttpResponse::json(
+                200,
+                json!({ "id": o.id, "pushed": pushed, "url": state.viewer_path(&o.id, session) }),
+            )
+        }
         Err(e) => HttpResponse::json(400, json!({ "error": e })),
     }
 }
@@ -952,6 +1053,17 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(r.body_bytes()).unwrap();
         let id = v["id"].as_str().unwrap().to_owned();
         assert_eq!(v["url"], format!("/{TOKEN}/viewer?open={id}"));
+        // With a session the viewer URL belongs to it.
+        let r = route(
+            &s,
+            "POST",
+            &format!("/{TOKEN}/register?s=sess1"),
+            vcd.to_string_lossy().as_bytes(),
+        );
+        assert_eq!(
+            json_body(&r)["url"],
+            format!("/{TOKEN}/viewer?s=sess1&open={id}")
+        );
 
         // Plain download source for a small file in the default (auto) mode.
         let r = route(&s, "GET", &format!("/{TOKEN}/source/{id}"), b"");
@@ -975,7 +1087,18 @@ mod tests {
         }
 
         let r = route(&s, "GET", &format!("/{TOKEN}/"), b"");
-        assert!(String::from_utf8_lossy(r.body_bytes()).contains("my dump.vcd"));
+        let html = String::from_utf8_lossy(r.body_bytes()).into_owned();
+        assert!(html.contains("my dump.vcd"));
+        assert!(html.contains(&format!("/{TOKEN}/viewer?open={id}")));
+        // The index of a session links to that session's viewer tab.
+        let r = route(&s, "GET", &format!("/{TOKEN}/?s=sess1"), b"");
+        let html = String::from_utf8_lossy(r.body_bytes()).into_owned();
+        assert!(html.contains(&format!("/{TOKEN}/viewer?s=sess1&amp;open={id}")));
+        // Malformed session ids are rejected.
+        assert_eq!(
+            route(&s, "GET", &format!("/{TOKEN}/?s=a%20b"), b"").status,
+            400
+        );
     }
 
     #[test]
@@ -1067,7 +1190,7 @@ mod tests {
         let id = register_id(&s, &vcd);
         let size = std::fs::metadata(&vcd).unwrap().len();
         let files = format!("/{TOKEN}/files/{id}/src.vcd");
-        let surver = format!("/{TOKEN}/surver/{id}");
+        let surver = format!("/{TOKEN}/surver/{id}/");
         let url = |s: &AppState| {
             let r = route(s, "GET", &format!("/{TOKEN}/source/{id}"), b"");
             assert_eq!(r.status, 200);
@@ -1079,17 +1202,72 @@ mod tests {
         assert_eq!(url(&s), files);
         s.set_surver_settings(SurverMode::Never, 0);
         assert_eq!(url(&s), files);
-        // always / auto with threshold 0: surver.
+        // always / auto with threshold 0: surver, with the file version in the URL.
         s.set_surver_settings(SurverMode::Always, 20);
-        assert_eq!(url(&s), surver);
+        let first = url(&s);
+        assert!(first.starts_with(&surver), "{first}");
         s.set_surver_settings(SurverMode::Auto, 0);
-        assert_eq!(url(&s), surver);
+        assert_eq!(url(&s), first);
+
+        // The proxied URL works through the router.
+        let r = route(&s, "GET", &format!("{first}/get_status"), b"");
+        assert_eq!(r.status, 200);
+        // Unknown or malformed versions are refused.
+        let r = route(
+            &s,
+            "GET",
+            &format!("{surver}0000000000000000/get_status"),
+            b"",
+        );
+        assert_eq!(r.status, 410);
+        let r = route(&s, "GET", &format!("{surver}nothex/get_status"), b"");
+        assert_eq!(r.status, 404);
+        let r = route(&s, "GET", &format!("/{TOKEN}/surver/{id}"), b"");
+        assert_eq!(r.status, 404);
+
+        // A rewritten file gets a new URL (and a new surver instance).
+        std::fs::write(
+            &vcd,
+            "$timescale 1ns $end\n$scope module top $end\n$var wire 1 # other $end\n\
+             $upscope $end\n$enddefinitions $end\n#0\n0#\n#7\n1#\n",
+        )
+        .unwrap();
+        let second = url(&s);
+        assert!(second.starts_with(&surver));
+        assert_ne!(second, first);
         s.surver.shutdown_all();
 
         assert_eq!(
             route(&s, "GET", &format!("/{TOKEN}/source/0123456789abcdef"), b"").status,
             404
         );
+    }
+
+    #[test]
+    fn source_route_reports_a_starting_surver_as_pending() {
+        let mut s = state();
+        // Nobody waits for surver: it is still starting when the route answers.
+        s.source_wait = Duration::ZERO;
+        let vcd = valid_vcd("pending.vcd");
+        let id = register_id(&s, &vcd);
+        s.set_surver_settings(SurverMode::Always, 0);
+        let r = route(&s, "GET", &format!("/{TOKEN}/source/{id}"), b"");
+        assert_eq!(r.status, 202);
+        assert!(r.no_store);
+        assert_eq!(
+            json_body(&r),
+            json!({ "name": "pending.vcd", "pending": true })
+        );
+        // Not the plain file while surver is merely slow; once it listens the
+        // same instance is used.
+        s.source_wait = crate::surver::START_TIMEOUT;
+        let r = route(&s, "GET", &format!("/{TOKEN}/source/{id}"), b"");
+        assert_eq!(r.status, 200);
+        assert!(json_body(&r)["url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("/{TOKEN}/surver/{id}/")));
+        s.surver.shutdown_all();
     }
 
     #[test]
@@ -1100,8 +1278,13 @@ mod tests {
         std::fs::write(&bad, "definitely not an fst file").unwrap();
         let id = register_id(&s, &bad);
         s.set_surver_settings(SurverMode::Always, 20);
-        let src = s.source_for(&id).unwrap();
-        assert_eq!(src.url, format!("/{TOKEN}/files/{id}/bad.fst"));
+        assert_eq!(
+            s.source_for(&id).unwrap(),
+            Source::Ready {
+                name: "bad.fst".into(),
+                url: format!("/{TOKEN}/files/{id}/bad.fst")
+            }
+        );
         s.surver.shutdown_all();
     }
 
@@ -1118,14 +1301,22 @@ mod tests {
         let html = String::from_utf8_lossy(r.body_bytes()).into_owned();
         assert!(html.contains(&format!("\"token\":\"{TOKEN}\"")));
         assert!(html.contains("\"open\":null"));
+        assert!(html.contains("\"session\":null"));
 
-        let r = route(&s, "GET", &format!("/{TOKEN}/viewer?open={id}"), b"");
+        let r = route(
+            &s,
+            "GET",
+            &format!("/{TOKEN}/viewer?s=sess1&open={id}"),
+            b"",
+        );
         assert_eq!(r.status, 200);
         let html = String::from_utf8_lossy(r.body_bytes()).into_owned();
         assert!(html.contains(&format!("\"open\":\"{id}\"")));
+        assert!(html.contains("\"name\":\"v.vcd\""));
+        assert!(html.contains("\"session\":\"sess1\""));
 
         // The page starts after the latest command so it is not replayed.
-        s.hub.push("x", "/x");
+        s.hub.push("sess1", &id, "v.vcd");
         let r = route(&s, "GET", &format!("/{TOKEN}/viewer?open={id}"), b"");
         assert!(String::from_utf8_lossy(r.body_bytes()).contains("\"seq\":1"));
 
@@ -1136,6 +1327,8 @@ mod tests {
             b"",
         );
         assert_eq!(r.status, 404);
+        let r = route(&s, "GET", &format!("/{TOKEN}/viewer?s=bad%2Fid"), b"");
+        assert_eq!(r.status, 400);
         assert_eq!(route(&s, "GET", "/wrong/viewer", b"").status, 404);
     }
 
@@ -1156,58 +1349,120 @@ mod tests {
     }
 
     #[test]
-    fn events_long_poll() {
+    fn events_long_poll_and_ack() {
         let mut s = state();
         s.poll_timeout = Duration::from_millis(50);
         let events = |s: &AppState, q: &str| route(s, "GET", &format!("/{TOKEN}/events{q}"), b"");
+        let ack =
+            |s: &AppState, body: &str| route(s, "POST", &format!("/{TOKEN}/ack"), body.as_bytes());
 
-        assert!(!s.hub.has_live_viewer());
-        let r = events(&s, "?client=tab1&after=0");
+        assert!(!s.hub.has_live_viewer("sess"));
+        let r = events(&s, "?s=sess&client=tab1&after=0");
         assert_eq!(r.status, 204);
         assert!(r.body_bytes().is_empty());
-        assert!(s.hub.has_live_viewer());
+        assert!(s.hub.has_live_viewer("sess"));
+        assert!(!s.hub.has_live_viewer("other"));
 
-        s.hub.push("a.vcd", "/t/files/1/a.vcd");
-        let r = events(&s, "?client=tab1&after=0");
+        s.hub.push("sess", "0123456789abcdef", "a.vcd");
+        let r = events(&s, "?s=sess&client=tab1&after=0");
         assert_eq!(r.status, 200);
         assert_eq!(
             json_body(&r),
-            json!({ "seq": 1, "name": "a.vcd", "url": "/t/files/1/a.vcd" })
+            json!({ "seq": 1, "id": "0123456789abcdef", "name": "a.vcd" })
         );
-        assert_eq!(events(&s, "?client=tab1&after=1").status, 204);
+        assert_eq!(events(&s, "?s=sess&client=tab1&after=1").status, 204);
         // `after` defaults to 0.
-        assert_eq!(events(&s, "?client=tab1").status, 200);
+        assert_eq!(events(&s, "?s=sess&client=tab1").status, 200);
+        // Other sessions do not see the command.
+        assert_eq!(events(&s, "?s=other&client=tab2&after=0").status, 204);
+
+        // Acknowledgements.
+        let r = ack(&s, r#"{"s":"sess","client":"tab1","seq":1}"#);
+        assert_eq!(r.status, 200);
+        assert_eq!(json_body(&r), json!({ "ok": true }));
+        assert!(s.hub.wait_ack("sess", 1, Duration::ZERO));
+        let r = ack(&s, r#"{"s":"sess","client":"tab1","seq":9}"#);
+        assert_eq!(json_body(&r), json!({ "ok": false }));
+        assert_eq!(ack(&s, "{}").status, 400);
+        assert_eq!(ack(&s, r#"{"s":"a b","client":"x","seq":1}"#).status, 400);
+        assert_eq!(ack(&s, "not json").status, 400);
+        assert_eq!(route(&s, "GET", &format!("/{TOKEN}/ack"), b"").status, 404);
 
         assert_eq!(events(&s, "").status, 400);
-        assert_eq!(events(&s, "?client=a%20b").status, 400);
-        assert_eq!(route(&s, "GET", "/wrong/events?client=x", b"").status, 404);
+        assert_eq!(events(&s, "?client=tab1").status, 400);
+        assert_eq!(events(&s, "?s=sess&client=a%20b").status, 400);
+        assert_eq!(
+            route(&s, "GET", "/wrong/events?s=x&client=x", b"").status,
+            404
+        );
     }
 
     #[test]
-    fn open_route_pushes_only_to_a_live_viewer() {
-        let s = state();
+    fn open_route_pushes_only_to_the_acknowledging_viewer_of_the_session() {
+        let mut s = state();
+        s.ack_timeout = Duration::from_millis(200);
+        let s = Arc::new(s);
         let vcd = temp_vcd("open.vcd");
-        let post = |s: &AppState, body: &[u8]| route(s, "POST", &format!("/{TOKEN}/open"), body);
+        let post = |s: &AppState, q: &str, body: &[u8]| {
+            route(s, "POST", &format!("/{TOKEN}/open{q}"), body)
+        };
         let body = vcd.to_string_lossy().into_owned();
 
-        let r = post(&s, body.as_bytes());
+        let r = post(&s, "?s=sess", body.as_bytes());
         assert_eq!(r.status, 200);
         let v = json_body(&r);
         let id = v["id"].as_str().unwrap().to_owned();
         assert_eq!(v["pushed"], false);
-        assert_eq!(v["url"], format!("/{TOKEN}/viewer?open={id}"));
+        assert_eq!(v["url"], format!("/{TOKEN}/viewer?s=sess&open={id}"));
         assert_eq!(s.hub.current_seq(), 0);
 
-        // A viewer tab polls: the next open is pushed to it.
-        assert!(s.hub.poll("tab", 0, Duration::from_millis(5)).is_none());
-        let r = post(&s, body.as_bytes());
+        // A viewer tab of the session polls and acknowledges: pushed.
+        let tab = {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || {
+                let cmd = s
+                    .hub
+                    .poll("sess", "tab", 0, Duration::from_secs(5))
+                    .unwrap();
+                assert!(s.hub.ack("sess", "tab", cmd.seq));
+                cmd
+            })
+        };
+        while !s.hub.has_live_viewer("sess") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Requests without a session (0.2.0 delegates) never push.
+        let r = post(&s, "", body.as_bytes());
+        assert_eq!(json_body(&r)["pushed"], false);
+        assert_eq!(json_body(&r)["url"], format!("/{TOKEN}/viewer?open={id}"));
+        // Nor do requests of another session.
+        assert_eq!(
+            json_body(&post(&s, "?s=other", body.as_bytes()))["pushed"],
+            false
+        );
+        let r = post(&s, "?s=sess", body.as_bytes());
         assert_eq!(json_body(&r)["pushed"], true);
-        let cmd = s.hub.poll("tab", 0, Duration::from_millis(5)).unwrap();
-        assert_eq!(cmd.name, "open.vcd");
-        assert_eq!(cmd.url, format!("/{TOKEN}/files/{id}/open.vcd"));
+        // Only the file id is pushed: the tab resolves the source itself.
+        assert_eq!(
+            tab.join().unwrap(),
+            crate::viewer::Command {
+                seq: 1,
+                id: id.clone(),
+                name: "open.vcd".into()
+            }
+        );
 
-        assert_eq!(post(&s, b"relative.vcd").status, 400);
-        assert_eq!(post(&s, b"\xff\xfe").status, 400);
+        // The tab is gone now (no acknowledgement): not pushed, quickly.
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            json_body(&post(&s, "?s=sess", body.as_bytes()))["pushed"],
+            false
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        assert_eq!(post(&s, "?s=sess", b"relative.vcd").status, 400);
+        assert_eq!(post(&s, "?s=sess", b"\xff\xfe").status, 400);
+        assert_eq!(post(&s, "?s=a%20b", body.as_bytes()).status, 400);
         assert_eq!(
             route(&s, "POST", "/wrong/open", body.as_bytes()).status,
             404
@@ -1311,13 +1566,13 @@ mod tests {
             raw_request(
                 port,
                 "GET",
-                &format!("/{TOKEN}/events?client=t1&after=0"),
+                &format!("/{TOKEN}/events?s=sess&client=t1&after=0"),
                 b"",
             )
         });
         // Wait until the poll is in flight.
         let t0 = std::time::Instant::now();
-        while !state.hub.has_live_viewer() {
+        while !state.hub.has_live_viewer("sess") {
             assert!(t0.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1327,7 +1582,7 @@ mod tests {
         assert!(t1.elapsed() < Duration::from_secs(2));
 
         // A push ends the poll early with the command.
-        state.hub.push("late.vcd", "/late");
+        state.hub.push("sess", "0123456789abcdef", "late.vcd");
         let raw = String::from_utf8_lossy(&poller.join().unwrap()).into_owned();
         assert!(raw.starts_with("HTTP/1.0 200"), "{raw}");
         assert!(raw.contains("late.vcd"));

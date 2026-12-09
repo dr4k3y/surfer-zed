@@ -1,7 +1,7 @@
 schema_version = 1
 id = "surfer"
 name = "Surfer Waveform Viewer"
-version = "0.2.0"
+version = "0.2.1"
 description = "Open VCD waveform files in the Surfer waveform viewer."
 authors = ["surfer-zed contributors"]
 repository = "https://github.com/dr4k3y/surfer-zed"

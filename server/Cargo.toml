@@ -1,6 +1,6 @@
 [package]
 name = "surfer-zed-server"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "EUPL-1.2"
 description = "Companion language server for the Surfer Zed extension: serves the Surfer waveform viewer (WASM) over HTTP and opens waveform files in it."

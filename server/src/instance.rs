@@ -1,7 +1,9 @@
 //! Coordination between several server instances (one per Zed window or
 //! worktree) that want the same port: the instance that owns the port writes a
 //! state file with its token; others detect it via `/health` and register their
-//! files with it ("delegate mode").
+//! files with it ("delegate mode"). Delegates pass their own LSP session id, so
+//! the owner only pushes files into the delegate's viewer tab, never into its
+//! own or another session's tab.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -12,7 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::http::APP_NAME;
 
+/// Connect / read timeout of plain requests to the owner.
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// Read timeout of `POST open`: the owner waits up to
+/// [`crate::viewer::ACK_TIMEOUT`] for the viewer tab's acknowledgement.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateFile {
@@ -77,9 +83,19 @@ pub fn remove_state_file(port: u16, token: &str) {
 
 /// Minimal blocking HTTP/1.0 client for 127.0.0.1. Returns (status, body).
 fn http_request(port: u16, method: &str, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    http_request_with_timeout(port, method, path, body, TIMEOUT)
+}
+
+fn http_request_with_timeout(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    read_timeout: Duration,
+) -> io::Result<(u16, Vec<u8>)> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, TIMEOUT)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let head = format!(
         "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -139,11 +155,22 @@ fn json_or_error(status: u16, resp: &[u8]) -> Result<serde_json::Value, String> 
 
 /// Registers `path` with the surfer-zed instance owning `port` (whose token is
 /// `token`) without opening it. Returns the viewer path
-/// (`/<token>/viewer?open=<id>`), e.g. for a document link.
-pub fn delegate_register(port: u16, token: &str, path: &Path) -> Result<String, String> {
+/// (`/<token>/viewer?s=<session>&open=<id>`; older owners return
+/// `viewer?open=<id>` or `view/<id>`), e.g. for a document link.
+pub fn delegate_register(
+    port: u16,
+    token: &str,
+    session: &str,
+    path: &Path,
+) -> Result<String, String> {
     let body = path.to_string_lossy();
-    let (status, resp) = http_request(port, "POST", &format!("/{token}/register"), body.as_bytes())
-        .map_err(|e| format!("request failed: {e}"))?;
+    let (status, resp) = http_request(
+        port,
+        "POST",
+        &format!("/{token}/register?s={session}"),
+        body.as_bytes(),
+    )
+    .map_err(|e| format!("request failed: {e}"))?;
     json_or_error(status, &resp)?
         .get("url")
         .and_then(|u| u.as_str())
@@ -154,27 +181,45 @@ pub fn delegate_register(port: u16, token: &str, path: &Path) -> Result<String, 
 /// Result of [`delegate_open`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct DelegatedOpen {
-    /// True if the owner pushed the file to its already open viewer tab.
+    /// True if the owner pushed the file to the (acknowledging) viewer tab of
+    /// our session.
     pub pushed: bool,
-    /// Viewer path (`/<token>/viewer?open=<id>`).
+    /// Viewer path (`/<token>/viewer?s=<session>&open=<id>`).
     pub url: String,
 }
 
-/// Asks the instance owning `port` to open `path`: it registers the file and
-/// pushes it to the open viewer tab if there is one.
-pub fn delegate_open(port: u16, token: &str, path: &Path) -> Result<DelegatedOpen, String> {
+/// Asks the instance owning `port` to open `path` for our LSP `session`: it
+/// registers the file and pushes it to that session's viewer tab if there is
+/// one. Blocks up to the owner's acknowledgement timeout, so call it off the
+/// LSP thread. `Ok(None)` means the owner predates `POST open` (0.1.x, 404):
+/// fall back to [`delegate_register`] and open the returned URL.
+pub fn delegate_open(
+    port: u16,
+    token: &str,
+    session: &str,
+    path: &Path,
+) -> Result<Option<DelegatedOpen>, String> {
     let body = path.to_string_lossy();
-    let (status, resp) = http_request(port, "POST", &format!("/{token}/open"), body.as_bytes())
-        .map_err(|e| format!("request failed: {e}"))?;
+    let (status, resp) = http_request_with_timeout(
+        port,
+        "POST",
+        &format!("/{token}/open?s={session}"),
+        body.as_bytes(),
+        OPEN_TIMEOUT,
+    )
+    .map_err(|e| format!("request failed: {e}"))?;
+    if status == 404 {
+        return Ok(None);
+    }
     let v = json_or_error(status, &resp)?;
     match (
         v.get("pushed").and_then(|p| p.as_bool()),
         v.get("url").and_then(|u| u.as_str()),
     ) {
-        (Some(pushed), Some(url)) => Ok(DelegatedOpen {
+        (Some(pushed), Some(url)) => Ok(Some(DelegatedOpen {
             pushed,
             url: url.to_owned(),
-        }),
+        })),
         _ => Err("malformed response".to_owned()),
     }
 }
@@ -191,16 +236,22 @@ mod tests {
         assert!(parse_response(b"garbage").is_none());
     }
 
-    #[test]
-    fn probe_and_delegate_against_real_server() {
-        use std::sync::Arc;
-        let state = Arc::new(crate::http::AppState::new(crate::http::generate_token()));
-        // Find a free port by binding an ephemeral listener first.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
-            .port();
+            .port()
+    }
+
+    #[test]
+    fn probe_and_delegate_against_real_server() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let mut state = crate::http::AppState::new(crate::http::generate_token());
+        state.ack_timeout = Duration::from_millis(300);
+        let state = Arc::new(state);
+        let port = free_port();
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let server = crate::http::HttpServer::start(addr, Arc::clone(&state)).unwrap();
         assert!(probe_surfer_zed(port));
@@ -216,27 +267,86 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let vcd = dir.join("d.vcd");
         std::fs::write(&vcd, "x").unwrap();
-        let url = delegate_register(port, &state.token, &vcd).unwrap();
-        assert!(url.starts_with(&format!("/{}/viewer?open=", state.token)));
-        assert!(delegate_register(port, "badtoken", &vcd).is_err());
-        assert!(delegate_register(port, &state.token, &dir.join("d.txt")).is_err());
+        let url = delegate_register(port, &state.token, "deleg", &vcd).unwrap();
+        assert!(url.starts_with(&format!("/{}/viewer?s=deleg&open=", state.token)));
+        assert!(delegate_register(port, "badtoken", "deleg", &vcd).is_err());
+        assert!(delegate_register(port, &state.token, "deleg", &dir.join("d.txt")).is_err());
 
-        // /open: not pushed while no viewer tab polls, pushed afterwards.
-        let opened = delegate_open(port, &state.token, &vcd).unwrap();
+        // /open: not pushed while no viewer tab of our session polls.
+        let opened = delegate_open(port, &state.token, "deleg", &vcd)
+            .unwrap()
+            .unwrap();
         assert!(!opened.pushed);
         assert_eq!(opened.url, url);
+        // A tab of *another* session (the owner's) is never used.
         assert!(state
             .hub
-            .poll("tab1", 0, std::time::Duration::from_millis(10))
+            .poll("owner", "ownertab", 0, Duration::from_millis(10))
             .is_none());
-        let opened = delegate_open(port, &state.token, &vcd).unwrap();
+        let opened = delegate_open(port, &state.token, "deleg", &vcd)
+            .unwrap()
+            .unwrap();
+        assert!(!opened.pushed);
+        assert_eq!(state.hub.current_seq(), 0);
+
+        // A tab of our session that acknowledges gets the file.
+        let tab = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                let cmd = state
+                    .hub
+                    .poll("deleg", "tab1", 0, Duration::from_secs(5))
+                    .unwrap();
+                assert!(state.hub.ack("deleg", "tab1", cmd.seq));
+                cmd
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let opened = delegate_open(port, &state.token, "deleg", &vcd)
+            .unwrap()
+            .unwrap();
         assert!(opened.pushed);
-        assert_eq!(state.hub.current_seq(), 1);
-        assert!(delegate_open(port, "badtoken", &vcd).is_err());
-        assert!(delegate_open(port, &state.token, &dir.join("d.txt")).is_err());
+        assert_eq!(tab.join().unwrap().name, "d.vcd");
+        // A tab that stopped answering: not pushed (the delegate opens a tab).
+        let opened = delegate_open(port, &state.token, "deleg", &vcd)
+            .unwrap()
+            .unwrap();
+        assert!(!opened.pushed);
+
+        // Wrong token: the owner answers 404 like an old server; the
+        // register fallback then fails too.
+        assert_eq!(delegate_open(port, "badtoken", "deleg", &vcd), Ok(None));
+        assert!(delegate_open(port, &state.token, "deleg", &dir.join("d.txt")).is_err());
 
         // A second bind on the same port must fail.
         assert!(crate::http::HttpServer::start(addr, Arc::clone(&state)).is_err());
         server.stop();
+    }
+
+    /// A 0.1.x owner has no `POST open` (404) and returns `view/<id>` URLs
+    /// from `POST register`.
+    #[test]
+    fn old_owner_without_open_route() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let request = server.recv().unwrap();
+                let response = if request.url().starts_with("/tok/register") {
+                    tiny_http::Response::from_string(r#"{"id":"abc","url":"/tok/view/abc"}"#)
+                        .with_status_code(200)
+                } else {
+                    tiny_http::Response::from_string("404 Not Found").with_status_code(404)
+                };
+                request.respond(response).unwrap();
+            }
+        });
+        let path = Path::new("/x/y.vcd");
+        assert_eq!(delegate_open(port, "tok", "sess", path), Ok(None));
+        assert_eq!(
+            delegate_register(port, "tok", "sess", path),
+            Ok("/tok/view/abc".to_owned())
+        );
+        handle.join().unwrap();
     }
 }
