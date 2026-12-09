@@ -1,0 +1,11 @@
+schema_version = 1
+id = "surfer"
+name = "Surfer Waveform Viewer"
+version = "0.1.0"
+description = "Open VCD waveform files in the Surfer waveform viewer."
+authors = ["surfer-zed contributors"]
+repository = "https://github.com/dr4k3y/surfer-zed"
+
+[language_servers.surfer-zed]
+name = "Surfer"
+languages = ["VCD"]

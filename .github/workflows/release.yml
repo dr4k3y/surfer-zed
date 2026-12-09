@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - name: Build Surfer web assets
+        run: scripts/build-surfer-wasm.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: surfer-assets
+          path: server/assets/surfer
+          if-no-files-found: error
+
+  build:
+    needs: wasm
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, kind: musl }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, kind: zigbuild }
+          - { target: aarch64-apple-darwin, os: macos-latest, kind: native }
+          - { target: x86_64-apple-darwin, os: macos-latest, kind: native }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, kind: native }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: surfer-assets
+          path: server/assets/surfer
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+          key: ${{ matrix.target }}
+
+      - name: Install musl-tools
+        if: matrix.kind == 'musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install zig and cargo-zigbuild
+        if: matrix.kind == 'zigbuild'
+        run: |
+          pip install ziglang
+          cargo install cargo-zigbuild --locked
+
+      - name: Build (native)
+        if: matrix.kind == 'native' || matrix.kind == 'musl'
+        working-directory: server
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Build (zigbuild)
+        if: matrix.kind == 'zigbuild'
+        working-directory: server
+        run: cargo zigbuild --release --target ${{ matrix.target }}
+
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          name="surfer-zed-server-${{ matrix.target }}.tar.gz"
+          tar -C server/target/${{ matrix.target }}/release -czf "$name" surfer-zed-server
+          echo "ASSET=$name" >> "$GITHUB_ENV"
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "surfer-zed-server-${{ matrix.target }}.zip"
+          Compress-Archive -Path "server/target/${{ matrix.target }}/release/surfer-zed-server.exe" -DestinationPath $name
+          "ASSET=$name" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

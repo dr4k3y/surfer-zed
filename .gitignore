@@ -1,0 +1,6 @@
+/target
+/server/target
+/server/assets/surfer/
+/.cache
+/*.wasm
+/grammars

@@ -1,0 +1,33 @@
+[package]
+name = "surfer-zed-server"
+version = "0.1.0"
+edition = "2021"
+license = "EUPL-1.2"
+description = "Companion language server for the Surfer Zed extension: serves the Surfer waveform viewer (WASM) over HTTP and opens waveform files in it."
+publish = false
+
+[[bin]]
+name = "surfer-zed-server"
+path = "src/main.rs"
+
+# Standalone crate: not a member of the root workspace.
+[workspace]
+
+[dependencies]
+lsp-server = "0.10"
+lsp-types = "0.97"
+tiny_http = "0.12"
+rust-embed = "8.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+mime_guess = "2"
+getrandom = "0.3"
+dirs = "6"
+which = "7"
+percent-encoding = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,19 @@
+surfer-zed
+==========
+
+The release binaries of `surfer-zed-server` bundle the Surfer web (WASM)
+build, which is licensed under the European Union Public Licence v1.2
+(EUPL-1.2).
+
+  Component : Surfer waveform viewer (web build)
+  Copyright : (c) Surfer contributors
+  License   : EUPL-1.2 (see LICENSE)
+  Source    : https://gitlab.com/surfer-project/surfer
+  Pinned ref: v0.7.0 (see SURFER_REF in scripts/build-surfer-wasm.sh)
+
+The bundled assets are produced unmodified by scripts/build-surfer-wasm.sh
+from the source at the pinned ref. The corresponding source code is available
+at the URL above.
+
+The remainder of this repository (Zed extension and companion server) is
+licensed under EUPL-1.2 as well.
