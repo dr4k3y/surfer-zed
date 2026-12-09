@@ -117,6 +117,8 @@ cannot be raised from the server side, so switch to the tab yourself.
 ### Opening a file with Ctrl/Cmd+click
 
 Every `.vcd` document has a link over its first line (tooltip "Open in Surfer").
+The link is not highlighted all the time: like go-to-definition, Zed underlines it
+only while you hold Ctrl (Cmd on macOS) and hover over the first line.
 Ctrl+click (Cmd+click on macOS) on the first line opens the file in the viewer. This
 relies on Zed's LSP document links (`lsp_document_links`, enabled by default). The
 alternative is `ctrl+.` / `cmd+.` and **Open in Surfer**.
@@ -230,7 +232,8 @@ language server is triggered. Instead:
   **Open in Surfer** (offered anywhere in a waveform file), or close the tab and open
   it again. (Reopening the same file within 3 seconds is ignored to suppress duplicate
   events.)
-- **Ctrl/Cmd+click on the first line does nothing.** Check that
+- **Ctrl/Cmd+click on the first line does nothing.** Hold Ctrl (Cmd) and hover over
+  the first line first: the link is only underlined while the modifier is held. Check that
   `lsp_document_links` is not disabled in your Zed settings, and that the file is a
   `.vcd` document opened in an editor tab.
 - **The browser cannot connect in an SSH session.** Check that the SSH connection in
