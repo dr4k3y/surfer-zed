@@ -21,7 +21,9 @@ remote projects.
 
 ## Features
 
-- VCD language registration (plain text) so Zed recognises `.vcd` files.
+- VCD language support: syntax highlighting (own tree-sitter grammar in
+  `grammars/tree-sitter-vcd`) and an outline of the `$scope` hierarchy (outline panel and
+  breadcrumbs).
 - Automatically opens the file in Surfer (in your browser) when a waveform file is opened.
 - One viewer tab: files opened later load into the already open Surfer tab instead of
   spawning a new tab each time.
@@ -274,4 +276,6 @@ cargo build --release --target wasm32-wasip2              # the Zed extension
 
 - [Surfer](https://gitlab.com/surfer-project/surfer) by the Surfer contributors, EUPL-1.2
   (the web build and the embedded surver, both from the same release tag).
-- This project is licensed under the [EUPL-1.2](LICENSE); see [NOTICE](NOTICE) for the bundled Surfer build.
+- The Zed extension (everything outside `server/`) is licensed under the [MIT License](LICENSE).
+- The companion server in `server/` is licensed under the [EUPL-1.2](server/LICENSE), because its
+  release binaries embed the Surfer web build and link `surver`; see [NOTICE](NOTICE).

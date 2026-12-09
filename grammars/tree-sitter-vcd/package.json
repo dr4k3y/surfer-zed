@@ -1,0 +1,17 @@
+{
+  "name": "tree-sitter-vcd",
+  "version": "0.1.0",
+  "description": "tree-sitter grammar for VCD (Value Change Dump) files",
+  "license": "MIT",
+  "keywords": ["parser", "tree-sitter", "vcd", "verilog", "waveform"],
+  "files": ["grammar.js", "tree-sitter.json", "src/**"],
+  "devDependencies": {
+    "tree-sitter-cli": "^0.27.2"
+  },
+  "tree-sitter": [
+    {
+      "scope": "source.vcd",
+      "file-types": ["vcd"]
+    }
+  ]
+}

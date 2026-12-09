@@ -1,0 +1,126 @@
+================================================================================
+Timestamps and scalar changes
+================================================================================
+#0
+0!
+1"
+x#
+Z$
+1#
+0$
+#12345
+--------------------------------------------------------------------------------
+
+(source_file
+  (timestamp)
+  (scalar_change)
+  (scalar_change)
+  (scalar_change)
+  (scalar_change)
+  (scalar_change)
+  (scalar_change)
+  (timestamp))
+
+================================================================================
+Vector, real and string changes
+================================================================================
+b0101 !
+B1x0z "
+b0 #
+r3.14 $
+r-1.5e-3 %
+rinf &
+rnan '
+sfoo\040bar (
+sC-String =
+--------------------------------------------------------------------------------
+
+(source_file
+  (vector_change)
+  (vector_change)
+  (vector_change)
+  (real_change)
+  (real_change)
+  (real_change)
+  (real_change)
+  (string_change)
+  (string_change))
+
+================================================================================
+Dump blocks (with and without closing $end)
+================================================================================
+$dumpvars
+0!
+b0 "
+$end
+#5
+$dumpoff
+x!
+$end
+$dumpon
+1!
+$end
+$dumpall
+1!
+$end
+$dumpvars
+1!
+#10
+0!
+--------------------------------------------------------------------------------
+
+(source_file
+  (dump_command)
+  (scalar_change)
+  (vector_change)
+  (end_command)
+  (timestamp)
+  (dump_command)
+  (scalar_change)
+  (end_command)
+  (dump_command)
+  (scalar_change)
+  (end_command)
+  (dump_command)
+  (scalar_change)
+  (end_command)
+  (dump_command)
+  (scalar_change)
+  (timestamp)
+  (scalar_change))
+
+================================================================================
+Comment inside the simulation section
+================================================================================
+#10
+$comment Show the parameter values. $end
+b1 -%
+--------------------------------------------------------------------------------
+
+(source_file
+  (timestamp)
+  (comment_command
+    (text)
+    (text)
+    (text)
+    (text))
+  (vector_change))
+
+================================================================================
+Identifier codes that look like syntax
+================================================================================
+#7
+b101 $
+b11 #
+r1.0 $end
+1$end
+0#5
+--------------------------------------------------------------------------------
+
+(source_file
+  (timestamp)
+  (vector_change)
+  (vector_change)
+  (real_change)
+  (scalar_change)
+  (scalar_change))

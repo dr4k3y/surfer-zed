@@ -1,0 +1,20 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "vcd",
+      "camelcase": "Vcd",
+      "scope": "source.vcd",
+      "path": ".",
+      "file-types": ["vcd"]
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "tree-sitter grammar for VCD (Value Change Dump) files",
+    "links": {
+      "repository": "https://github.com/dr4k3y/surfer-zed"
+    }
+  }
+}

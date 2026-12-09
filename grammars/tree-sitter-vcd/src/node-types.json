@@ -1,0 +1,442 @@
+[
+  {
+    "type": "comment_command",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "text",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "date_command",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "text",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "dump_command",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "end_command",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "enddefinitions_command",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "generic_command",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "command_name",
+          "named": true
+        },
+        {
+          "type": "text",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "reference",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "scope",
+    "named": true,
+    "fields": {
+      "name": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "scope_name",
+            "named": true
+          }
+        ]
+      },
+      "type": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "scope_type",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "comment_command",
+          "named": true
+        },
+        {
+          "type": "date_command",
+          "named": true
+        },
+        {
+          "type": "dump_command",
+          "named": true
+        },
+        {
+          "type": "end_command",
+          "named": true
+        },
+        {
+          "type": "enddefinitions_command",
+          "named": true
+        },
+        {
+          "type": "generic_command",
+          "named": true
+        },
+        {
+          "type": "real_change",
+          "named": true
+        },
+        {
+          "type": "scalar_change",
+          "named": true
+        },
+        {
+          "type": "scope",
+          "named": true
+        },
+        {
+          "type": "string_change",
+          "named": true
+        },
+        {
+          "type": "timescale_declaration",
+          "named": true
+        },
+        {
+          "type": "timestamp",
+          "named": true
+        },
+        {
+          "type": "var_declaration",
+          "named": true
+        },
+        {
+          "type": "vector_change",
+          "named": true
+        },
+        {
+          "type": "version_command",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "scope_name",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "scope_type",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "size",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "source_file",
+    "named": true,
+    "root": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "comment_command",
+          "named": true
+        },
+        {
+          "type": "date_command",
+          "named": true
+        },
+        {
+          "type": "dump_command",
+          "named": true
+        },
+        {
+          "type": "end_command",
+          "named": true
+        },
+        {
+          "type": "enddefinitions_command",
+          "named": true
+        },
+        {
+          "type": "generic_command",
+          "named": true
+        },
+        {
+          "type": "real_change",
+          "named": true
+        },
+        {
+          "type": "scalar_change",
+          "named": true
+        },
+        {
+          "type": "scope",
+          "named": true
+        },
+        {
+          "type": "string_change",
+          "named": true
+        },
+        {
+          "type": "timescale_declaration",
+          "named": true
+        },
+        {
+          "type": "timestamp",
+          "named": true
+        },
+        {
+          "type": "var_declaration",
+          "named": true
+        },
+        {
+          "type": "vector_change",
+          "named": true
+        },
+        {
+          "type": "version_command",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "timescale_declaration",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "timescale_number",
+          "named": true
+        },
+        {
+          "type": "timescale_unit",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "timescale_number",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "var_declaration",
+    "named": true,
+    "fields": {
+      "id": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier_code",
+            "named": true
+          }
+        ]
+      },
+      "reference": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "reference",
+            "named": true
+          }
+        ]
+      },
+      "size": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "size",
+            "named": true
+          }
+        ]
+      },
+      "type": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "var_type",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "bit_select",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "var_type",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "version_command",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "text",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "$comment",
+    "named": false
+  },
+  {
+    "type": "$date",
+    "named": false
+  },
+  {
+    "type": "$dumpall",
+    "named": false
+  },
+  {
+    "type": "$dumpoff",
+    "named": false
+  },
+  {
+    "type": "$dumpon",
+    "named": false
+  },
+  {
+    "type": "$dumpvars",
+    "named": false
+  },
+  {
+    "type": "$end",
+    "named": false
+  },
+  {
+    "type": "$enddefinitions",
+    "named": false
+  },
+  {
+    "type": "$scope",
+    "named": false
+  },
+  {
+    "type": "$timescale",
+    "named": false
+  },
+  {
+    "type": "$upscope",
+    "named": false
+  },
+  {
+    "type": "$var",
+    "named": false
+  },
+  {
+    "type": "$version",
+    "named": false
+  },
+  {
+    "type": "bit_select",
+    "named": true
+  },
+  {
+    "type": "command_name",
+    "named": true
+  },
+  {
+    "type": "identifier_code",
+    "named": true
+  },
+  {
+    "type": "real_change",
+    "named": true
+  },
+  {
+    "type": "scalar_change",
+    "named": true
+  },
+  {
+    "type": "string_change",
+    "named": true
+  },
+  {
+    "type": "text",
+    "named": true
+  },
+  {
+    "type": "timescale_unit",
+    "named": true
+  },
+  {
+    "type": "timestamp",
+    "named": true
+  },
+  {
+    "type": "vector_change",
+    "named": true
+  }
+]

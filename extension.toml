@@ -1,11 +1,16 @@
 schema_version = 1
 id = "surfer"
 name = "Surfer Waveform Viewer"
-version = "0.2.1"
-description = "Open VCD waveform files in the Surfer waveform viewer."
+version = "0.3.0"
+description = "VCD syntax highlighting and waveform viewing in the Surfer viewer, also for remote projects."
 authors = ["surfer-zed contributors"]
 repository = "https://github.com/dr4k3y/surfer-zed"
 
 [language_servers.surfer-zed]
 name = "Surfer"
 languages = ["VCD"]
+
+[grammars.vcd]
+repository = "https://github.com/dr4k3y/surfer-zed"
+rev = "PLACEHOLDER_REV"
+path = "grammars/tree-sitter-vcd"

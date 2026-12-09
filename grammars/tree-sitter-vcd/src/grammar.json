@@ -1,0 +1,458 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/grammar.schema.json",
+  "name": "vcd",
+  "rules": {
+    "source_file": {
+      "type": "REPEAT",
+      "content": {
+        "type": "SYMBOL",
+        "name": "_item"
+      }
+    },
+    "_item": {
+      "type": "CHOICE",
+      "members": [
+        {
+          "type": "SYMBOL",
+          "name": "scope"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "var_declaration"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "timescale_declaration"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "comment_command"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "date_command"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "version_command"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "enddefinitions_command"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "dump_command"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "generic_command"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "timestamp"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "_change"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "end_command"
+        }
+      ]
+    },
+    "scope": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "$scope"
+        },
+        {
+          "type": "FIELD",
+          "name": "type",
+          "content": {
+            "type": "SYMBOL",
+            "name": "scope_type"
+          }
+        },
+        {
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "FIELD",
+              "name": "name",
+              "content": {
+                "type": "SYMBOL",
+                "name": "scope_name"
+              }
+            },
+            {
+              "type": "BLANK"
+            }
+          ]
+        },
+        {
+          "type": "STRING",
+          "value": "$end"
+        },
+        {
+          "type": "REPEAT",
+          "content": {
+            "type": "SYMBOL",
+            "name": "_item"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": "$upscope"
+        },
+        {
+          "type": "STRING",
+          "value": "$end"
+        }
+      ]
+    },
+    "scope_type": {
+      "type": "PATTERN",
+      "value": "[A-Za-z_][A-Za-z0-9_]*"
+    },
+    "scope_name": {
+      "type": "PATTERN",
+      "value": "\\S+"
+    },
+    "var_declaration": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "$var"
+        },
+        {
+          "type": "FIELD",
+          "name": "type",
+          "content": {
+            "type": "SYMBOL",
+            "name": "var_type"
+          }
+        },
+        {
+          "type": "FIELD",
+          "name": "size",
+          "content": {
+            "type": "SYMBOL",
+            "name": "size"
+          }
+        },
+        {
+          "type": "FIELD",
+          "name": "id",
+          "content": {
+            "type": "SYMBOL",
+            "name": "identifier_code"
+          }
+        },
+        {
+          "type": "FIELD",
+          "name": "reference",
+          "content": {
+            "type": "SYMBOL",
+            "name": "reference"
+          }
+        },
+        {
+          "type": "REPEAT",
+          "content": {
+            "type": "SYMBOL",
+            "name": "bit_select"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": "$end"
+        }
+      ]
+    },
+    "var_type": {
+      "type": "PATTERN",
+      "value": "[A-Za-z_][A-Za-z0-9_]*"
+    },
+    "size": {
+      "type": "PATTERN",
+      "value": "[0-9]+"
+    },
+    "reference": {
+      "type": "PATTERN",
+      "value": "\\S+"
+    },
+    "bit_select": {
+      "type": "PATTERN",
+      "value": "\\[[^\\]\\s]*\\]"
+    },
+    "timescale_declaration": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "$timescale"
+        },
+        {
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "SYMBOL",
+              "name": "timescale_number"
+            },
+            {
+              "type": "BLANK"
+            }
+          ]
+        },
+        {
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "SYMBOL",
+              "name": "timescale_unit"
+            },
+            {
+              "type": "BLANK"
+            }
+          ]
+        },
+        {
+          "type": "STRING",
+          "value": "$end"
+        }
+      ]
+    },
+    "timescale_number": {
+      "type": "PATTERN",
+      "value": "[0-9]+"
+    },
+    "timescale_unit": {
+      "type": "PATTERN",
+      "value": "[A-Za-z]+"
+    },
+    "comment_command": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "$comment"
+        },
+        {
+          "type": "REPEAT",
+          "content": {
+            "type": "SYMBOL",
+            "name": "text"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": "$end"
+        }
+      ]
+    },
+    "date_command": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "$date"
+        },
+        {
+          "type": "REPEAT",
+          "content": {
+            "type": "SYMBOL",
+            "name": "text"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": "$end"
+        }
+      ]
+    },
+    "version_command": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "$version"
+        },
+        {
+          "type": "REPEAT",
+          "content": {
+            "type": "SYMBOL",
+            "name": "text"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": "$end"
+        }
+      ]
+    },
+    "enddefinitions_command": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "$enddefinitions"
+        },
+        {
+          "type": "STRING",
+          "value": "$end"
+        }
+      ]
+    },
+    "generic_command": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "SYMBOL",
+          "name": "command_name"
+        },
+        {
+          "type": "REPEAT",
+          "content": {
+            "type": "SYMBOL",
+            "name": "text"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": "$end"
+        }
+      ]
+    },
+    "command_name": {
+      "type": "PATTERN",
+      "value": "\\$[A-Za-z_][A-Za-z0-9_]*"
+    },
+    "text": {
+      "type": "TOKEN",
+      "content": {
+        "type": "CHOICE",
+        "members": [
+          {
+            "type": "PATTERN",
+            "value": "[^\\s$]\\S*"
+          },
+          {
+            "type": "PATTERN",
+            "value": "\\$([^\\se]\\S*)?"
+          },
+          {
+            "type": "PATTERN",
+            "value": "\\$e([^\\sn]\\S*)?"
+          },
+          {
+            "type": "PATTERN",
+            "value": "\\$en([^\\sd]\\S*)?"
+          },
+          {
+            "type": "PATTERN",
+            "value": "\\$end\\S+"
+          }
+        ]
+      }
+    },
+    "dump_command": {
+      "type": "CHOICE",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "$dumpvars"
+        },
+        {
+          "type": "STRING",
+          "value": "$dumpall"
+        },
+        {
+          "type": "STRING",
+          "value": "$dumpon"
+        },
+        {
+          "type": "STRING",
+          "value": "$dumpoff"
+        }
+      ]
+    },
+    "end_command": {
+      "type": "STRING",
+      "value": "$end"
+    },
+    "timestamp": {
+      "type": "PATTERN",
+      "value": "#[0-9]+"
+    },
+    "_change": {
+      "type": "CHOICE",
+      "members": [
+        {
+          "type": "SYMBOL",
+          "name": "scalar_change"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "vector_change"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "real_change"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "string_change"
+        }
+      ]
+    },
+    "scalar_change": {
+      "type": "TOKEN",
+      "content": {
+        "type": "PATTERN",
+        "value": "[01xXzZuUwWlLhH-][!-~]+"
+      }
+    },
+    "vector_change": {
+      "type": "TOKEN",
+      "content": {
+        "type": "PATTERN",
+        "value": "[bB][01xXzZuUwWlLhH-]+[ \\t]+[!-~]+"
+      }
+    },
+    "real_change": {
+      "type": "TOKEN",
+      "content": {
+        "type": "PATTERN",
+        "value": "[rR][-+.0-9A-Za-z]+[ \\t]+[!-~]+"
+      }
+    },
+    "string_change": {
+      "type": "TOKEN",
+      "content": {
+        "type": "PATTERN",
+        "value": "s\\S*[ \\t]+[!-~]+"
+      }
+    },
+    "identifier_code": {
+      "type": "PATTERN",
+      "value": "[!-~]+"
+    }
+  },
+  "extras": [
+    {
+      "type": "PATTERN",
+      "value": "\\s+"
+    }
+  ],
+  "conflicts": [],
+  "precedences": [],
+  "externals": [],
+  "inline": [],
+  "supertypes": [],
+  "reserved": {}
+}

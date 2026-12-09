@@ -3,4 +3,7 @@
 /server/assets/surfer/
 /.cache
 /*.wasm
-/grammars
+# Zed's dev-extension build output (grammars/<name>/ clone and grammars/<name>.wasm);
+# grammars/tree-sitter-vcd/ is our own grammar source and IS tracked.
+/grammars/vcd/
+/grammars/*.wasm

@@ -1,2 +1,3 @@
 name = "VCD"
+grammar = "vcd"
 path_suffixes = ["vcd"]

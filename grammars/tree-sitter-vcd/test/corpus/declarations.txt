@@ -1,0 +1,164 @@
+================================================================================
+Header text commands
+================================================================================
+$date
+	Tue Mar 25 18:09:14 2025
+$end
+$version
+	GTKWave Analyzer v3.3.116 $dumpvars not a command $en $e $
+$end
+$comment $endx and $$end are text $end
+$comment $end
+--------------------------------------------------------------------------------
+
+(source_file
+  (date_command
+    (text)
+    (text)
+    (text)
+    (text)
+    (text))
+  (version_command
+    (text)
+    (text)
+    (text)
+    (text)
+    (text)
+    (text)
+    (text)
+    (text)
+    (text)
+    (text))
+  (comment_command
+    (text)
+    (text)
+    (text)
+    (text)
+    (text))
+  (comment_command))
+
+================================================================================
+Timescale
+================================================================================
+$timescale 1ns $end
+$timescale 10 ps $end
+$timescale
+	1fs
+$end
+--------------------------------------------------------------------------------
+
+(source_file
+  (timescale_declaration
+    (timescale_number)
+    (timescale_unit))
+  (timescale_declaration
+    (timescale_number)
+    (timescale_unit))
+  (timescale_declaration
+    (timescale_number)
+    (timescale_unit)))
+
+================================================================================
+Scopes and variables
+================================================================================
+$scope module top $end
+$var wire 1 ! clk $end
+$var reg 8 # counter [7:0] $end
+$var wire 4 $ b[5:2] $end
+$var wire 24 -Z mem[973][23:0] $end
+$var real 64 ( sine $end
+$scope vhdl_record rr $end
+$var string 0 % d $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+--------------------------------------------------------------------------------
+
+(source_file
+  (scope
+    (scope_type)
+    (scope_name)
+    (var_declaration
+      (var_type)
+      (size)
+      (identifier_code)
+      (reference))
+    (var_declaration
+      (var_type)
+      (size)
+      (identifier_code)
+      (reference)
+      (bit_select))
+    (var_declaration
+      (var_type)
+      (size)
+      (identifier_code)
+      (reference))
+    (var_declaration
+      (var_type)
+      (size)
+      (identifier_code)
+      (reference))
+    (var_declaration
+      (var_type)
+      (size)
+      (identifier_code)
+      (reference))
+    (scope
+      (scope_type)
+      (scope_name)
+      (var_declaration
+        (var_type)
+        (size)
+        (identifier_code)
+        (reference))))
+  (enddefinitions_command))
+
+================================================================================
+Empty scope name and special identifier codes
+================================================================================
+$scope module  $end
+$var wire 1 $ dollar $end
+$var wire 1 # hash $end
+$var wire 1 ~ tilde $end
+$upscope $end
+--------------------------------------------------------------------------------
+
+(source_file
+  (scope
+    (scope_type)
+    (var_declaration
+      (var_type)
+      (size)
+      (identifier_code)
+      (reference))
+    (var_declaration
+      (var_type)
+      (size)
+      (identifier_code)
+      (reference))
+    (var_declaration
+      (var_type)
+      (size)
+      (identifier_code)
+      (reference))))
+
+================================================================================
+Unknown and vendor commands
+================================================================================
+$attrbegin misc 03 /home/oscar/test.vhdl 1 $end
+$attrend $end
+$custom_thing $end
+--------------------------------------------------------------------------------
+
+(source_file
+  (generic_command
+    (command_name)
+    (text)
+    (text)
+    (text)
+    (text))
+  (generic_command
+    (command_name))
+  (generic_command
+    (command_name)))
