@@ -5,7 +5,14 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-pub const DEFAULT_PORT: u16 = 8910;
+/// How a remote (SSH) session makes the viewer reachable from the client's browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAccess {
+    /// Also listen on the address the SSH client used to reach this host.
+    Direct,
+    /// Listen on 127.0.0.1 only; the user forwards the port (Zed `port_forwards`).
+    Forward,
+}
 
 /// How a waveform file is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,20 +27,24 @@ pub enum Viewer {
 pub struct Config {
     /// Open the viewer automatically when a waveform file is opened in Zed.
     pub auto_open: bool,
-    /// HTTP port on 127.0.0.1.
-    pub port: u16,
+    /// Explicit HTTP port; `None` selects the default for the detected
+    /// environment (8910 local, 8911 for WSL and SSH).
+    pub port: Option<u16>,
     pub viewer: Viewer,
     /// Explicit path to the native `surfer` binary (otherwise searched on PATH).
     pub surfer_path: Option<PathBuf>,
+    /// How SSH sessions expose the viewer (see [`RemoteAccess`]).
+    pub remote_access: RemoteAccess,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             auto_open: true,
-            port: DEFAULT_PORT,
+            port: None,
             viewer: Viewer::Browser,
             surfer_path: None,
+            remote_access: RemoteAccess::Direct,
         }
     }
 }
@@ -80,9 +91,9 @@ impl Config {
         if let Some(v) = obj.get("port") {
             touched = true;
             match v {
-                Value::Null => self.port = DEFAULT_PORT,
+                Value::Null => self.port = None,
                 other => match other.as_u64().and_then(|p| u16::try_from(p).ok()) {
-                    Some(p) if p != 0 => self.port = p,
+                    Some(p) if p != 0 => self.port = Some(p),
                     _ => log_invalid("port", other),
                 },
             }
@@ -109,6 +120,24 @@ impl Config {
                 other => log_invalid("surfer_path", other),
             }
         }
+        if let Some(v) = obj.get("remote_access") {
+            touched = true;
+            match v {
+                Value::String(s) if s.eq_ignore_ascii_case("direct") => {
+                    self.remote_access = RemoteAccess::Direct
+                }
+                Value::String(s) if s.eq_ignore_ascii_case("forward") => {
+                    self.remote_access = RemoteAccess::Forward
+                }
+                other => {
+                    // null resets silently; anything else is logged and reset too.
+                    if !other.is_null() {
+                        log_invalid("remote_access", other);
+                    }
+                    self.remote_access = RemoteAccess::Direct;
+                }
+            }
+        }
         touched
     }
 }
@@ -127,7 +156,8 @@ mod tests {
         let c = Config::from_init_options(None);
         assert_eq!(c, Config::default());
         assert!(c.auto_open);
-        assert_eq!(c.port, 8910);
+        assert_eq!(c.port, None);
+        assert_eq!(c.remote_access, RemoteAccess::Direct);
         assert_eq!(c.viewer, Viewer::Browser);
         assert_eq!(c.surfer_path, None);
         assert_eq!(
@@ -146,10 +176,12 @@ mod tests {
             "auto_open": false,
             "port": 12345,
             "viewer": "native",
-            "surfer_path": "/opt/surfer/surfer"
+            "surfer_path": "/opt/surfer/surfer",
+            "remote_access": "forward"
         })));
+        assert_eq!(c.remote_access, RemoteAccess::Forward);
         assert!(!c.auto_open);
-        assert_eq!(c.port, 12345);
+        assert_eq!(c.port, Some(12345));
         assert_eq!(c.viewer, Viewer::Native);
         assert_eq!(c.surfer_path, Some(PathBuf::from("/opt/surfer/surfer")));
     }
@@ -157,7 +189,7 @@ mod tests {
     #[test]
     fn partial_keeps_defaults() {
         let c = Config::from_init_options(Some(&json!({ "port": 9000 })));
-        assert_eq!(c.port, 9000);
+        assert_eq!(c.port, Some(9000));
         assert!(c.auto_open);
         assert_eq!(c.viewer, Viewer::Browser);
     }
@@ -168,11 +200,12 @@ mod tests {
             "port": 70000,
             "viewer": "vscode",
             "auto_open": "yes",
-            "surfer_path": 3
+            "surfer_path": 3,
+            "remote_access": 7
         })));
         assert_eq!(c, Config::default());
         let c = Config::from_init_options(Some(&json!({ "port": 0 })));
-        assert_eq!(c.port, DEFAULT_PORT);
+        assert_eq!(c.port, None);
     }
 
     #[test]
@@ -180,7 +213,7 @@ mod tests {
         let mut c = Config::default();
         assert!(c.apply_settings(&json!({ "surfer": { "viewer": "native", "port": 1234 } })));
         assert_eq!(c.viewer, Viewer::Native);
-        assert_eq!(c.port, 1234);
+        assert_eq!(c.port, Some(1234));
 
         // Top level, applied on top of the current config.
         assert!(c.apply_settings(&json!({ "auto_open": false })));
@@ -199,6 +232,19 @@ mod tests {
         let mut c = Config::from_init_options(Some(&json!({ "surfer_path": "x", "port": 1 })));
         c.apply(&json!({ "surfer_path": null, "port": null }));
         assert_eq!(c.surfer_path, None);
-        assert_eq!(c.port, DEFAULT_PORT);
+        assert_eq!(c.port, None);
+    }
+
+    #[test]
+    fn remote_access_values() {
+        let mut c = Config::default();
+        c.apply(&json!({ "remote_access": "Forward" }));
+        assert_eq!(c.remote_access, RemoteAccess::Forward);
+        // Invalid values are logged and reset to the default.
+        c.apply(&json!({ "remote_access": "tunnel" }));
+        assert_eq!(c.remote_access, RemoteAccess::Direct);
+        c.apply(&json!({ "remote_access": "forward" }));
+        c.apply(&json!({ "remote_access": null }));
+        assert_eq!(c.remote_access, RemoteAccess::Direct);
     }
 }

@@ -5,6 +5,7 @@
 //! browser when a waveform file (.vcd/.fst/.ghw) is opened.
 
 mod config;
+mod env;
 mod http;
 mod instance;
 mod lsp;

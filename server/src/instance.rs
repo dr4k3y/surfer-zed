@@ -110,6 +110,20 @@ pub fn probe_surfer_zed(port: u16) -> bool {
     }
 }
 
+/// Asks the surfer-zed instance owning `port` for the origin (`http://host:port`)
+/// its viewer URLs should use. `None` if it cannot be determined.
+pub fn delegate_base(port: u16, token: &str) -> Option<String> {
+    let (status, resp) = http_request(port, "GET", &format!("/{token}/info"), b"").ok()?;
+    if status != 200 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&resp).ok()?;
+    v.get("base")
+        .and_then(|b| b.as_str())
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned)
+}
+
 /// Registers `path` with the surfer-zed instance owning `port` (whose token is
 /// `token`). Returns the view path (`/<token>/view/<id>`).
 pub fn delegate_register(port: u16, token: &str, path: &Path) -> Result<String, String> {
@@ -149,8 +163,16 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let server = crate::http::HttpServer::start(port, Arc::clone(&state)).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let server = crate::http::HttpServer::start(addr, Arc::clone(&state)).unwrap();
         assert!(probe_surfer_zed(port));
+        assert_eq!(delegate_base(port, &state.token), None);
+        state.set_url_base(format!("http://localhost:{port}"));
+        assert_eq!(
+            delegate_base(port, &state.token),
+            Some(format!("http://localhost:{port}"))
+        );
+        assert_eq!(delegate_base(port, "badtoken"), None);
 
         let dir = std::env::temp_dir().join(format!("surfer-zed-inst-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -162,7 +184,7 @@ mod tests {
         assert!(delegate_register(port, &state.token, &dir.join("d.txt")).is_err());
 
         // A second bind on the same port must fail.
-        assert!(crate::http::HttpServer::start(port, Arc::clone(&state)).is_err());
+        assert!(crate::http::HttpServer::start(addr, Arc::clone(&state)).is_err());
         server.stop();
     }
 }

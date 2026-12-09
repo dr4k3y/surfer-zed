@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use lsp_types::{
 use serde_json::{json, Value};
 
 use crate::config::{Config, Viewer};
+use crate::env::{self, Environment};
 use crate::http::{generate_token, AppState, HttpServer, VERSION};
 use crate::registry::{canonicalize, is_waveform};
 use crate::{instance, open};
@@ -44,7 +46,7 @@ pub fn run() -> Result<i32, DynError> {
     ));
 
     let exit_code = {
-        let mut server = Server::new(&connection, init);
+        let mut server = Server::new(&connection, init, Environment::detect_current());
         let code = server.main_loop();
         server.cleanup();
         code
@@ -151,8 +153,63 @@ fn arg_to_path(arg: &str) -> Option<PathBuf> {
 enum Endpoint {
     /// This process owns the HTTP server.
     Own,
-    /// Another surfer-zed instance owns the port; it has this token.
-    Delegate { token: String },
+    /// Another surfer-zed instance owns the port; it has this token. `base` is
+    /// the origin it wants viewer URLs to use, if it told us.
+    Delegate { token: String, base: Option<String> },
+}
+
+/// The listeners this process currently runs.
+struct Bound {
+    plan: env::Plan,
+    /// 127.0.0.1:<port>: always present; also used for delegation.
+    loopback: HttpServer,
+    /// <server address>:<port> for direct access in SSH sessions.
+    direct: Option<HttpServer>,
+    /// Host used in viewer URLs (`localhost`, or the server address when direct).
+    url_host: String,
+}
+
+impl Bound {
+    fn port(&self) -> u16 {
+        self.plan.port
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}:{}", self.url_host, self.plan.port)
+    }
+
+    fn stop(self) {
+        self.loopback.stop();
+        if let Some(direct) = self.direct {
+            direct.stop();
+        }
+    }
+}
+
+/// Suppresses duplicate `didOpen` notifications for the same file.
+#[derive(Default)]
+struct Debounce {
+    recent: HashMap<PathBuf, Instant>,
+}
+
+impl Debounce {
+    /// Returns true if `key` was not recorded within the debounce window (and
+    /// records it).
+    fn allow(&mut self, key: &Path, now: Instant) -> bool {
+        self.recent
+            .retain(|_, t| now.saturating_duration_since(*t) < DEBOUNCE);
+        if self.recent.contains_key(key) {
+            return false;
+        }
+        self.recent.insert(key.to_path_buf(), now);
+        true
+    }
+
+    /// Forgets `key` (the document was closed), so reopening it always opens
+    /// the viewer again.
+    fn forget(&mut self, key: &Path) {
+        self.recent.remove(key);
+    }
 }
 
 /// Outgoing requests waiting for a client response.
@@ -164,27 +221,29 @@ struct Server<'a> {
     conn: &'a Connection,
     state: Arc<AppState>,
     config: Config,
-    http: Option<HttpServer>,
+    env: Environment,
+    bound: Option<Bound>,
     show_document: bool,
     pending: HashMap<RequestId, Pending>,
     next_request_id: i32,
-    recent_opens: HashMap<PathBuf, Instant>,
+    recent_opens: Debounce,
     shutdown_requested: bool,
 }
 
 impl<'a> Server<'a> {
-    fn new(conn: &'a Connection, init: InitInfo) -> Self {
+    fn new(conn: &'a Connection, init: InitInfo, env: Environment) -> Self {
         let state = Arc::new(AppState::new(generate_token()));
         state.set_roots(init.roots);
         let mut server = Self {
             conn,
             state,
             config: init.config,
-            http: None,
+            env,
+            bound: None,
             show_document: init.show_document,
             pending: HashMap::new(),
             next_request_id: 1,
-            recent_opens: HashMap::new(),
+            recent_opens: Debounce::default(),
             shutdown_requested: false,
         };
         // Bind eagerly so the index URL works right away; failures are only
@@ -213,9 +272,9 @@ impl<'a> Server<'a> {
     }
 
     fn cleanup(&mut self) {
-        if let Some(http) = self.http.take() {
-            instance::remove_state_file(http.port, &self.state.token);
-            http.stop();
+        if let Some(bound) = self.bound.take() {
+            instance::remove_state_file(bound.port(), &self.state.token);
+            bound.stop();
         }
     }
 
@@ -275,14 +334,7 @@ impl<'a> Server<'a> {
                 self.respond(req.id, Value::Null);
             }
             "textDocument/codeAction" => {
-                let actions = req
-                    .params
-                    .pointer("/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .filter(|uri| uri_to_path(uri).is_some_and(|p| is_waveform(&p)))
-                    .map(code_actions)
-                    .unwrap_or_default();
-                self.respond(req.id, Value::Array(actions));
+                self.respond(req.id, Value::Array(code_actions_for(&req.params)));
             }
             "workspace/executeCommand" => self.on_execute_command(req),
             _ => self.respond_err(
@@ -370,12 +422,24 @@ impl<'a> Server<'a> {
                     self.open(&path);
                 }
             }
+            "textDocument/didClose" => {
+                // Closing the tab ends the debounce window: reopening it must
+                // always open the viewer again.
+                if let Some(path) = not
+                    .params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .and_then(uri_to_path)
+                {
+                    self.recent_opens.forget(&debounce_key(&path));
+                }
+            }
             "workspace/didChangeConfiguration" => {
                 let settings = not.params.get("settings").cloned().unwrap_or(Value::Null);
-                let old_port = self.config.port;
+                let old = (self.config.port, self.config.remote_access);
                 if self.config.apply_settings(&settings) {
                     log(&format!("configuration changed: {:?}", self.config));
-                    if self.config.port != old_port {
+                    if (self.config.port, self.config.remote_access) != old {
                         if let Err(e) = self.ensure_endpoint() {
                             self.log_message(MessageType::WARNING, &e);
                         }
@@ -413,50 +477,60 @@ impl<'a> Server<'a> {
 
     /// Returns true if `path` was not auto-opened within the debounce window.
     fn debounce(&mut self, path: &Path) -> bool {
-        let key = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let now = Instant::now();
-        self.recent_opens
-            .retain(|_, t| now.duration_since(*t) < DEBOUNCE);
-        if self.recent_opens.contains_key(&key) {
+        let key = debounce_key(path);
+        let allowed = self.recent_opens.allow(&key, Instant::now());
+        if !allowed {
             log(&format!("ignoring repeated open of {}", key.display()));
-            return false;
         }
-        self.recent_opens.insert(key, now);
-        true
+        allowed
     }
 
-    /// Makes sure the viewer is reachable: binds the configured port if this
-    /// process does not own it yet, otherwise looks for another surfer-zed
-    /// instance on that port.
+    /// Makes sure the viewer is reachable: binds the planned listeners if this
+    /// process does not own them yet (or the settings changed), otherwise looks
+    /// for another surfer-zed instance on that port.
     fn ensure_endpoint(&mut self) -> Result<Endpoint, String> {
-        let port = self.config.port;
-        if let Some(http) = self.http.take() {
-            if http.port == port {
-                self.http = Some(http);
+        let plan = env::plan(&self.env, self.config.port, self.config.remote_access);
+        let port = plan.port;
+        if let Some(bound) = self.bound.take() {
+            if bound.plan == plan {
+                self.bound = Some(bound);
                 return Ok(Endpoint::Own);
             }
-            // Port changed in the configuration: release the old one.
-            instance::remove_state_file(http.port, &self.state.token);
-            http.stop();
+            // Port or access mode changed in the configuration: rebind.
+            instance::remove_state_file(bound.port(), &self.state.token);
+            bound.stop();
         }
-        match HttpServer::start(port, Arc::clone(&self.state)) {
-            Ok(http) => {
+        let loopback_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        match HttpServer::start(loopback_addr, Arc::clone(&self.state)) {
+            Ok(loopback) => {
                 if let Err(e) = instance::write_state_file(port, &self.state.token) {
                     log(&format!("cannot write state file: {e}"));
                 }
-                self.http = Some(http);
-                self.log_message(
-                    MessageType::INFO,
-                    &format!("Surfer HTTP server listening on http://127.0.0.1:{port}"),
-                );
+                let (direct, url_host) = self.bind_direct(&plan);
+                let bound = Bound {
+                    plan,
+                    loopback,
+                    direct,
+                    url_host,
+                };
+                self.state.set_url_base(bound.base_url());
+                self.log_message(MessageType::INFO, &describe_listening(&bound));
+                self.bound = Some(bound);
                 Ok(Endpoint::Own)
             }
             Err(bind_err) => {
                 if instance::probe_surfer_zed(port) {
                     match instance::read_state_file(port) {
                         Some(sf) if sf.token != self.state.token => {
-                            log(&format!("port {port} is owned by surfer-zed pid {}; delegating", sf.pid));
-                            Ok(Endpoint::Delegate { token: sf.token })
+                            log(&format!(
+                                "port {port} is owned by surfer-zed pid {}; delegating",
+                                sf.pid
+                            ));
+                            let base = instance::delegate_base(port, &sf.token);
+                            Ok(Endpoint::Delegate {
+                                token: sf.token,
+                                base,
+                            })
                         }
                         _ => Err(format!(
                             "Port {port} is used by another surfer-zed server, but its state file ({}) \
@@ -470,9 +544,35 @@ impl<'a> Server<'a> {
                     Err(format!(
                         "Surfer: port {port} on 127.0.0.1 is in use by another program ({bind_err}). \
                          Choose a free port in your Zed settings: \
-                         \"lsp\": {{ \"surfer-zed\": {{ \"initialization_options\": {{ \"port\": 8911 }} }} }}"
+                         \"lsp\": {{ \"surfer-zed\": {{ \"initialization_options\": {{ \"port\": 18910 }} }} }}"
                     ))
                 }
+            }
+        }
+    }
+
+    /// Binds the optional direct-access listener of an SSH session. Returns the
+    /// listener and the host to use in viewer URLs.
+    fn bind_direct(&self, plan: &env::Plan) -> (Option<HttpServer>, String) {
+        let Some(addr) = &plan.direct else {
+            return (None, "localhost".to_owned());
+        };
+        let port = plan.port;
+        match HttpServer::start(addr.socket_addr(port), Arc::clone(&self.state)) {
+            Ok(server) => (Some(server), addr.url_host()),
+            Err(e) => {
+                self.show_message(
+                    MessageType::WARNING,
+                    &format!(
+                        "Surfer: cannot listen on {}:{port} ({e}); the viewer is only reachable \
+                         on localhost:{port} of your local machine. Add \
+                         \"port_forwards\": [{{\"local_port\": {port}, \"remote_port\": {port}}}] \
+                         to this SSH connection in your Zed settings, or set \
+                         `remote_access` to \"forward\".",
+                        addr.display()
+                    ),
+                );
+                (None, "localhost".to_owned())
             }
         }
     }
@@ -531,6 +631,7 @@ impl<'a> Server<'a> {
     }
 
     fn open_browser(&mut self, path: &Path) {
+        let mut base = None;
         let view_path = match self.ensure_endpoint() {
             Ok(Endpoint::Own) => match self.state.registry.register(path) {
                 Ok((id, _)) => self.state.view_path(&id),
@@ -542,15 +643,21 @@ impl<'a> Server<'a> {
                     return;
                 }
             },
-            Ok(Endpoint::Delegate { token }) => {
-                match instance::delegate_register(self.config.port, &token, path) {
-                    Ok(p) => p,
+            Ok(Endpoint::Delegate {
+                token,
+                base: delegate_base,
+            }) => {
+                let port = self.delegate_port();
+                match instance::delegate_register(port, &token, path) {
+                    Ok(p) => {
+                        base = delegate_base;
+                        p
+                    }
                     Err(e) => {
                         self.show_message(
                             MessageType::ERROR,
                             &format!(
-                                "Surfer: the surfer-zed server on port {} refused {}: {e}",
-                                self.config.port,
+                                "Surfer: the surfer-zed server on port {port} refused {}: {e}",
                                 path.display()
                             ),
                         );
@@ -563,21 +670,38 @@ impl<'a> Server<'a> {
                 return;
             }
         };
-        let url = format!("http://localhost:{}{view_path}", self.config.port);
-        self.show_url(url);
+        let base = base.unwrap_or_else(|| self.own_base_or_local());
+        self.show_url(format!("{base}{view_path}"));
     }
 
     fn show_index(&mut self) {
-        let index_path = match self.ensure_endpoint() {
-            Ok(Endpoint::Own) => self.state.index_path(),
-            Ok(Endpoint::Delegate { token }) => format!("/{token}/"),
+        let (index_path, base) = match self.ensure_endpoint() {
+            Ok(Endpoint::Own) => (self.state.index_path(), self.own_base_or_local()),
+            Ok(Endpoint::Delegate { token, base }) => (
+                format!("/{token}/"),
+                base.unwrap_or_else(|| self.own_base_or_local()),
+            ),
             Err(e) => {
                 self.show_message(MessageType::ERROR, &e);
                 return;
             }
         };
-        let url = format!("http://localhost:{}{index_path}", self.config.port);
-        self.show_url(url);
+        self.show_url(format!("{base}{index_path}"));
+    }
+
+    /// Port of the instance we delegate to (we do not own a listener then).
+    fn delegate_port(&self) -> u16 {
+        env::plan(&self.env, self.config.port, self.config.remote_access).port
+    }
+
+    /// Origin for viewer URLs: our own if we own the listeners, otherwise
+    /// `localhost` on the port of the instance we delegate to (used when that
+    /// instance did not report its origin).
+    fn own_base_or_local(&self) -> String {
+        match &self.bound {
+            Some(bound) => bound.base_url(),
+            None => format!("http://localhost:{}", self.delegate_port()),
+        }
     }
 
     fn show_url(&mut self, url: String) {
@@ -596,6 +720,50 @@ impl<'a> Server<'a> {
             &format!("Surfer viewer: open {url} in your browser"),
         );
     }
+}
+
+/// Key under which a document is tracked by the debounce.
+fn debounce_key(path: &Path) -> PathBuf {
+    canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Describes the listeners for the startup log.
+fn describe_listening(bound: &Bound) -> String {
+    let port = bound.port();
+    let plan = &bound.plan;
+    let mut text = format!("{} -> listening on 127.0.0.1:{port}", plan.environment);
+    match (&bound.direct, &plan.direct) {
+        (Some(_), Some(addr)) => {
+            text.push_str(&format!(
+                " and {}:{port}, direct access",
+                addr.url_host().trim_matches(['[', ']'])
+            ));
+        }
+        (None, Some(_)) => text.push_str(" only (direct bind failed, localhost only)"),
+        _ if plan.forward_mode => text.push_str(
+            " only, forward mode (add \"port_forwards\" for this port to your Zed SSH connection)",
+        ),
+        _ => {}
+    }
+    if plan.explicit_port {
+        text.push_str(&format!("; port {port} set explicitly"));
+    }
+    text.push_str(&format!("; viewer URLs: {}/...", bound.base_url()));
+    text
+}
+
+/// Code actions for a `textDocument/codeAction` request. The range is
+/// deliberately ignored: in a waveform document the actions are offered
+/// everywhere, so they show up in Zed's code actions menu (ctrl+. / cmd+.)
+/// no matter where the cursor is. That menu is the way to reopen the viewer
+/// for an already open tab, which sends no `didOpen`.
+fn code_actions_for(params: &Value) -> Vec<Value> {
+    params
+        .pointer("/textDocument/uri")
+        .and_then(Value::as_str)
+        .filter(|uri| uri_to_path(uri).is_some_and(|p| is_waveform(&p)))
+        .map(code_actions)
+        .unwrap_or_default()
 }
 
 fn code_actions(uri: &str) -> Vec<Value> {
@@ -633,7 +801,7 @@ mod tests {
             "initializationOptions": { "port": 18910 }
         }));
         assert!(info.show_document);
-        assert_eq!(info.config.port, 18910);
+        assert_eq!(info.config.port, Some(18910));
         assert_eq!(info.roots, vec![uri_to_path(root_uri).unwrap()]);
 
         let info = InitInfo::parse(&json!({ "capabilities": {}, "initializationOptions": null }));
@@ -649,6 +817,80 @@ mod tests {
         assert_eq!(a[0]["command"]["command"], CMD_OPEN);
         assert_eq!(a[0]["command"]["arguments"][0], "file:///x/y.vcd");
         assert_eq!(a[1]["command"]["command"], CMD_SHOW_INDEX);
+    }
+
+    #[test]
+    fn code_actions_for_any_range_of_a_waveform_document() {
+        let uri = if cfg!(windows) {
+            "file:///C:/x/y.vcd"
+        } else {
+            "file:///x/y.vcd"
+        };
+        for (line, ch) in [(0, 0), (5, 3), (1_000_000, 0)] {
+            let params = json!({
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": line, "character": ch },
+                    "end": { "line": line, "character": ch }
+                },
+                "context": { "diagnostics": [] }
+            });
+            let a = code_actions_for(&params);
+            assert_eq!(a.len(), 2);
+            // "Open in Surfer" is listed first.
+            assert_eq!(a[0]["title"], "Open in Surfer");
+            assert_eq!(a[0]["command"]["command"], CMD_OPEN);
+        }
+        // Not a waveform document, or no document at all: nothing.
+        assert!(
+            code_actions_for(&json!({ "textDocument": { "uri": "file:///x/y.rs" } })).is_empty()
+        );
+        assert!(code_actions_for(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn debounce_suppresses_duplicates_and_close_resets() {
+        let mut d = Debounce::default();
+        let key = PathBuf::from("/x/y.vcd");
+        let other = PathBuf::from("/x/z.vcd");
+        let t0 = Instant::now();
+        assert!(d.allow(&key, t0));
+        // Duplicate didOpen inside the window is ignored; other files are not affected.
+        assert!(!d.allow(&key, t0 + Duration::from_secs(1)));
+        assert!(d.allow(&other, t0 + Duration::from_secs(1)));
+        // didClose forgets the entry: closing and reopening opens the viewer again.
+        d.forget(&key);
+        assert!(d.allow(&key, t0 + Duration::from_secs(2)));
+        // The window expires on its own.
+        assert!(!d.allow(&key, t0 + Duration::from_secs(4)));
+        assert!(d.allow(&key, t0 + DEBOUNCE + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn startup_log_describes_listeners() {
+        use crate::config::RemoteAccess;
+        let ssh = Environment::detect(|k| {
+            (k == "SSH_CONNECTION").then(|| "10.0.0.2 4000 192.168.1.20 22".to_owned())
+        });
+        let plan = env::plan(&ssh, None, RemoteAccess::Direct);
+        let state = Arc::new(AppState::new("tok".into()));
+        let loopback =
+            HttpServer::start(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::clone(&state)).unwrap();
+        let direct = plan.direct.is_some().then(|| {
+            HttpServer::start(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::clone(&state)).unwrap()
+        });
+        let bound = Bound {
+            plan,
+            loopback,
+            direct,
+            url_host: "192.168.1.20".into(),
+        };
+        let text = describe_listening(&bound);
+        assert!(text.starts_with(
+            "SSH session detected (SSH_CONNECTION, server address 192.168.1.20) -> listening on 127.0.0.1:8911 and 192.168.1.20:8911, direct access"
+        ), "{text}");
+        assert!(text.contains("http://192.168.1.20:8911/..."));
+        bound.stop();
     }
 
     #[test]

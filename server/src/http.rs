@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
@@ -43,6 +44,8 @@ pub struct AppState {
     pub registry: Registry,
     /// Workspace folders, used by the index page.
     pub roots: RwLock<Vec<PathBuf>>,
+    /// Origin the browser should use (`http://host:port`), set once bound.
+    url_base: RwLock<String>,
 }
 
 impl AppState {
@@ -51,7 +54,19 @@ impl AppState {
             token,
             registry: Registry::default(),
             roots: RwLock::new(Vec::new()),
+            url_base: RwLock::new(String::new()),
         }
+    }
+
+    pub fn set_url_base(&self, base: String) {
+        *self.url_base.write().unwrap_or_else(|e| e.into_inner()) = base;
+    }
+
+    pub fn url_base(&self) -> String {
+        self.url_base
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_roots(&self, roots: Vec<PathBuf>) {
@@ -156,23 +171,21 @@ pub fn route(state: &AppState, method: &str, url: &str, body: &[u8]) -> HttpResp
         };
     }
 
-    let Some(rest) = path
+    // The first path segment must be the token; anything else gets a helpful 404.
+    let first = path.strip_prefix('/').and_then(|p| p.split('/').next());
+    if first != Some(state.token.as_str()) {
+        return unknown_link_page();
+    }
+    let rest = path[1 + state.token.len()..]
         .strip_prefix('/')
-        .and_then(|p| p.strip_prefix(state.token.as_str()))
-    else {
-        return HttpResponse::not_found();
-    };
-    let rest = match rest {
-        "" => "",
-        r => match r.strip_prefix('/') {
-            Some(r) => r,
-            None => return HttpResponse::not_found(),
-        },
-    };
+        .unwrap_or_default();
 
     match (method, rest) {
         (_, "") if is_get => index_page(state),
         ("POST", "register") => register(state, body),
+        (_, "info") if is_get => {
+            HttpResponse::json(200, json!({ "base": state.url_base(), "version": VERSION }))
+        }
         (_, r) if is_get => {
             if let Some(id) = r.strip_prefix("view/") {
                 view_page(state, id)
@@ -189,6 +202,29 @@ pub fn route(state: &AppState, method: &str, url: &str, body: &[u8]) -> HttpResp
         }
         _ => HttpResponse::not_found(),
     }
+}
+
+/// 404 page for requests whose first path segment is not this server's token.
+/// It reveals nothing but the version.
+fn unknown_link_page() -> HttpResponse {
+    let body = format!(
+        "<h1>Unknown link</h1>\
+         <p>This surfer-zed server (version {version}) does not know this link.</p>\
+         <p>The most common cause is a port conflict: another surfer-zed instance (for example \
+         the one of a local Zed window) occupies this port on your machine, so an SSH port \
+         forward of a remote session could not bind it and the browser reached the wrong server.</p>\
+         <ul>\
+         <li>Local sessions use port 8910 by default, remote (SSH) and WSL sessions use 8911.</li>\
+         <li>In SSH sessions the server is reachable directly on the remote host by default \
+         (<code>remote_access: \"direct\"</code>).</li>\
+         <li>Alternatively set the <code>port</code> initialization option explicitly, for example \
+         to different values for different projects.</li>\
+         </ul>\
+         <p class=\"dim\">Links are only valid while the Zed session that created them is running; \
+         open the file again in Zed to get a fresh link.</p>",
+        version = html_escape(VERSION)
+    );
+    HttpResponse::html(404, page("Unknown link - surfer-zed", &body))
 }
 
 /// Escapes text for HTML element content and attribute values.
@@ -397,17 +433,16 @@ fn register(state: &AppState, body: &[u8]) -> HttpResponse {
     }
 }
 
-/// A running HTTP server bound to 127.0.0.1.
+/// A running HTTP server bound to one socket address.
 pub struct HttpServer {
     server: Arc<tiny_http::Server>,
-    pub port: u16,
     thread: Option<JoinHandle<()>>,
 }
 
 impl HttpServer {
-    /// Binds 127.0.0.1:`port` and starts serving in a background thread.
-    pub fn start(port: u16, state: Arc<AppState>) -> io::Result<Self> {
-        let server = tiny_http::Server::http(("127.0.0.1", port)).map_err(io::Error::other)?;
+    /// Binds `addr` and starts serving in a background thread.
+    pub fn start(addr: SocketAddr, state: Arc<AppState>) -> io::Result<Self> {
+        let server = tiny_http::Server::http(addr).map_err(io::Error::other)?;
         let server = Arc::new(server);
         let accept = Arc::clone(&server);
         let thread = std::thread::Builder::new()
@@ -426,7 +461,6 @@ impl HttpServer {
             })?;
         Ok(Self {
             server,
-            port,
             thread: Some(thread),
         })
     }
@@ -546,6 +580,35 @@ mod tests {
             404
         );
         assert_eq!(route(&s, "GET", &format!("/{TOKEN}/"), b"").status, 200);
+    }
+
+    #[test]
+    fn unknown_token_gets_helpful_html_404() {
+        let s = state();
+        for url in ["/", "/wrong/", "/favicon.ico", &format!("/{TOKEN}x/")] {
+            let r = route(&s, "GET", url, b"");
+            assert_eq!(r.status, 404, "{url}");
+            assert!(r.content_type.starts_with("text/html"));
+            let html = String::from_utf8_lossy(r.body_bytes()).into_owned();
+            assert!(html.contains(&format!("version {VERSION}")), "{url}");
+            assert!(html.contains("8910") && html.contains("8911"));
+            assert!(!html.contains(TOKEN));
+        }
+        // A request with the right token but unknown route stays a plain 404.
+        let r = route(&s, "GET", &format!("/{TOKEN}/nope"), b"");
+        assert_eq!(r.status, 404);
+        assert!(r.content_type.starts_with("text/plain"));
+    }
+
+    #[test]
+    fn info_route_reports_base() {
+        let s = state();
+        s.set_url_base("http://localhost:8910".into());
+        let r = route(&s, "GET", &format!("/{TOKEN}/info"), b"");
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(r.body_bytes()).unwrap();
+        assert_eq!(v["base"], "http://localhost:8910");
+        assert_eq!(route(&s, "GET", "/wrong/info", b"").status, 404);
     }
 
     #[test]
