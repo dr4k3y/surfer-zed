@@ -11,6 +11,8 @@ mod instance;
 mod lsp;
 mod open;
 mod registry;
+mod surver;
+mod viewer;
 
 fn main() {
     let mut args = std::env::args().skip(1);

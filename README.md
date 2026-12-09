@@ -24,6 +24,11 @@ remote projects.
 
 - VCD language registration (plain text) so Zed recognises `.vcd` files.
 - Automatically opens the file in Surfer (in your browser) when a waveform file is opened.
+- One viewer tab: files opened later load into the already open Surfer tab instead of
+  spawning a new tab each time.
+- Large files are parsed on the machine that holds them (embedded Surfer server, "surver")
+  and only the signals you look at are sent to the browser.
+- Ctrl/Cmd+click on the first line of a `.vcd` opens it in Surfer.
 - Bundled Surfer web build, no internet access needed at runtime.
 - Works for remote projects out of the box: SSH (direct access, or port forwarding) and WSL2.
 - Optional native viewer mode: launch a locally installed `surfer` binary instead.
@@ -72,7 +77,9 @@ the GitHub releases of this repository automatically. Supported platforms: macOS
         "port": 8910,
         "remote_access": "direct",
         "viewer": "browser",
-        "surfer_path": null
+        "surfer_path": null,
+        "surver": "auto",
+        "surver_threshold_mb": 20
       }
     }
   }
@@ -86,7 +93,41 @@ the GitHub releases of this repository automatically. Supported platforms: macOS
 | `remote_access` | `"direct"` | Only relevant in SSH sessions. `"direct"`: besides 127.0.0.1 the server also listens on the address the SSH client used to reach the host, and viewer URLs point there, so no port forwarding is needed. `"forward"`: listen on 127.0.0.1 only and use Zed `port_forwards`. |
 | `viewer`      | `"browser"` | `"browser"` opens the bundled web build in your browser; `"native"` launches a native `surfer` binary. |
 | `surfer_path` | `null`      | Path to the native `surfer` binary for `viewer = "native"`; otherwise it is searched on `PATH`. |
+| `surver`      | `"auto"`    | How files are served to the viewer. `"auto"`: files of at least `surver_threshold_mb` are parsed server side by the embedded surver; smaller files are downloaded and parsed in the browser. `"always"`: every file goes through surver. `"never"`: always download the whole file. If surver cannot start, the plain download is used. |
+| `surver_threshold_mb` | `20` | Size limit (MiB) for `surver = "auto"`. `null` restores the default. |
 | `binary.path` | unset       | Use this server binary instead of the downloaded one. |
+
+## One viewer tab
+
+The first file you open creates a Surfer tab in your browser. While that tab is
+open, every further waveform file you open in Zed is loaded into it (Surfer replaces
+the current waveform), and the tab title changes to `<file> - Surfer`; a leading
+`●` marks a load that happened while the tab was in the background. A browser
+cannot be raised from the server side, so switch to the tab yourself.
+
+- A tab counts as open while it keeps polling the server (it is considered gone about
+  35 seconds after it stopped, for example when the browser discarded it); the next
+  file then opens a fresh tab.
+- If you open the viewer in a second tab (for example with the link below), the older
+  tab steps aside: it tries to close itself and otherwise shows a notice with a
+  "Use this tab again" button.
+
+### Opening a file with Ctrl/Cmd+click
+
+Every `.vcd` document has a link over its first line (tooltip "Open in Surfer").
+Ctrl+click (Cmd+click on macOS) on the first line opens the file in the viewer. This
+relies on Zed's LSP document links (`lsp_document_links`, enabled by default). The
+alternative is `ctrl+.` / `cmd+.` and **Open in Surfer**.
+
+## Large files (surver)
+
+The server embeds Surfer's own remote server, surver (same project and release tag as
+the web build). For files above `surver_threshold_mb` (default 20 MiB) the browser
+does not download the whole file; surver parses it on the machine that holds the
+file, using several threads, and the browser requests only the signals you add to the
+view. Requests go through the same HTTP port and token as the viewer
+(`/<token>/surver/<id>/...`), so no extra port has to be reachable, locally or over
+SSH. Idle surver instances are stopped after 30 minutes and started again on demand.
 
 ## Remote development
 
@@ -162,11 +203,16 @@ language server is triggered. Instead:
   server instead. Local sessions use port 8910 and remote sessions 8911 by default,
   and SSH sessions use direct access by default, which avoids the problem. If you
   set `port` explicitly, make sure different sessions use different ports.
-- **The viewer does not reopen when I click an already open file.** Zed only tells
-  the server when a buffer is opened, not when you switch to an existing tab. Press
-  `ctrl+.` (`cmd+.` on macOS) in the file and choose **Open in Surfer** (offered
-  anywhere in a waveform file), or close the tab and open it again. (Reopening the
-  same file within 3 seconds is ignored to suppress duplicate events.)
+- **The viewer does not reopen when I click an already open file in the project
+  panel.** This cannot be detected: when a tab is merely focused, Zed sends nothing to
+  language servers (only opening a buffer produces an event). Ctrl+click (Cmd+click on
+  macOS) on the first line of the file, or press `ctrl+.` (`cmd+.`) and choose
+  **Open in Surfer** (offered anywhere in a waveform file), or close the tab and open
+  it again. (Reopening the same file within 3 seconds is ignored to suppress duplicate
+  events.)
+- **Ctrl/Cmd+click on the first line does nothing.** Check that
+  `lsp_document_links` is not disabled in your Zed settings, and that the file is a
+  `.vcd` document opened in an editor tab.
 - **The browser cannot connect in an SSH session.** With direct access the firewall
   on the remote host must allow the port (8911 by default), and your machine must be
   able to reach the host at the address you used for SSH. Otherwise set
@@ -175,8 +221,10 @@ language server is triggered. Instead:
 ## Limitations
 
 - VCD files are text, so Zed still opens them in an editor tab (large ones can be slow).
-- Surfer runs as WASM in the browser and parses large files single-threaded.
-- Each open creates a new browser tab.
+- Without surver (`surver = "never"`, or files below the threshold) Surfer runs as WASM
+  in the browser and parses the file single-threaded.
+- The browser tab cannot be brought to the foreground by the server; look for the `●`
+  marker in the tab title.
 
 ## Development
 
@@ -200,5 +248,6 @@ cargo build --release --target wasm32-wasip2              # the Zed extension
 
 ## Credits & license
 
-- [Surfer](https://gitlab.com/surfer-project/surfer) by the Surfer contributors, EUPL-1.2.
+- [Surfer](https://gitlab.com/surfer-project/surfer) by the Surfer contributors, EUPL-1.2
+  (the web build and the embedded surver, both from the same release tag).
 - This project is licensed under the [EUPL-1.2](LICENSE); see [NOTICE](NOTICE) for the bundled Surfer build.

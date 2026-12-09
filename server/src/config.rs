@@ -23,6 +23,21 @@ pub enum Viewer {
     Native,
 }
 
+/// When large waveform files are served through an embedded `surver`
+/// (parsed server side, only the viewed signals are sent to the browser).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurverMode {
+    /// Use surver for files of at least `surver_threshold_mb`.
+    Auto,
+    /// Use surver for every file.
+    Always,
+    /// Always serve the plain file.
+    Never,
+}
+
+/// Default for [`Config::surver_threshold_mb`].
+pub const DEFAULT_SURVER_THRESHOLD_MB: u64 = 20;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Open the viewer automatically when a waveform file is opened in Zed.
@@ -35,6 +50,10 @@ pub struct Config {
     pub surfer_path: Option<PathBuf>,
     /// How SSH sessions expose the viewer (see [`RemoteAccess`]).
     pub remote_access: RemoteAccess,
+    /// Whether files are served through an embedded surver (see [`SurverMode`]).
+    pub surver: SurverMode,
+    /// In `auto` mode, files of at least this size (MiB) go through surver.
+    pub surver_threshold_mb: u64,
 }
 
 impl Default for Config {
@@ -45,6 +64,8 @@ impl Default for Config {
             viewer: Viewer::Browser,
             surfer_path: None,
             remote_access: RemoteAccess::Direct,
+            surver: SurverMode::Auto,
+            surver_threshold_mb: DEFAULT_SURVER_THRESHOLD_MB,
         }
     }
 }
@@ -138,6 +159,32 @@ impl Config {
                 }
             }
         }
+        if let Some(v) = obj.get("surver") {
+            touched = true;
+            match v {
+                Value::Null => self.surver = SurverMode::Auto,
+                Value::String(s) if s.eq_ignore_ascii_case("auto") => {
+                    self.surver = SurverMode::Auto
+                }
+                Value::String(s) if s.eq_ignore_ascii_case("always") => {
+                    self.surver = SurverMode::Always
+                }
+                Value::String(s) if s.eq_ignore_ascii_case("never") => {
+                    self.surver = SurverMode::Never
+                }
+                other => log_invalid("surver", other),
+            }
+        }
+        if let Some(v) = obj.get("surver_threshold_mb") {
+            touched = true;
+            match v {
+                Value::Null => self.surver_threshold_mb = DEFAULT_SURVER_THRESHOLD_MB,
+                other => match other.as_u64() {
+                    Some(mb) => self.surver_threshold_mb = mb,
+                    None => log_invalid("surver_threshold_mb", other),
+                },
+            }
+        }
         touched
     }
 }
@@ -160,6 +207,8 @@ mod tests {
         assert_eq!(c.remote_access, RemoteAccess::Direct);
         assert_eq!(c.viewer, Viewer::Browser);
         assert_eq!(c.surfer_path, None);
+        assert_eq!(c.surver, SurverMode::Auto);
+        assert_eq!(c.surver_threshold_mb, 20);
         assert_eq!(
             Config::from_init_options(Some(&Value::Null)),
             Config::default()
@@ -177,9 +226,13 @@ mod tests {
             "port": 12345,
             "viewer": "native",
             "surfer_path": "/opt/surfer/surfer",
-            "remote_access": "forward"
+            "remote_access": "forward",
+            "surver": "always",
+            "surver_threshold_mb": 5
         })));
         assert_eq!(c.remote_access, RemoteAccess::Forward);
+        assert_eq!(c.surver, SurverMode::Always);
+        assert_eq!(c.surver_threshold_mb, 5);
         assert!(!c.auto_open);
         assert_eq!(c.port, Some(12345));
         assert_eq!(c.viewer, Viewer::Native);
@@ -201,7 +254,9 @@ mod tests {
             "viewer": "vscode",
             "auto_open": "yes",
             "surfer_path": 3,
-            "remote_access": 7
+            "remote_access": 7,
+            "surver": "sometimes",
+            "surver_threshold_mb": -3
         })));
         assert_eq!(c, Config::default());
         let c = Config::from_init_options(Some(&json!({ "port": 0 })));
@@ -246,5 +301,30 @@ mod tests {
         c.apply(&json!({ "remote_access": "forward" }));
         c.apply(&json!({ "remote_access": null }));
         assert_eq!(c.remote_access, RemoteAccess::Direct);
+    }
+
+    #[test]
+    fn surver_values() {
+        let mut c = Config::default();
+        c.apply(&json!({ "surver": "Never" }));
+        assert_eq!(c.surver, SurverMode::Never);
+        // Invalid values are ignored (the previous value stays).
+        c.apply(&json!({ "surver": "maybe", "surver_threshold_mb": "big" }));
+        assert_eq!(c.surver, SurverMode::Never);
+        assert_eq!(c.surver_threshold_mb, 20);
+        c.apply(&json!({ "surver_threshold_mb": 0.5 }));
+        assert_eq!(c.surver_threshold_mb, 20);
+        // 0 is valid: every file goes through surver in auto mode.
+        c.apply(&json!({ "surver": "auto", "surver_threshold_mb": 0 }));
+        assert_eq!(c.surver, SurverMode::Auto);
+        assert_eq!(c.surver_threshold_mb, 0);
+        // null resets to the defaults.
+        c.apply(&json!({ "surver": "always", "surver_threshold_mb": 99 }));
+        c.apply(&json!({ "surver": null, "surver_threshold_mb": null }));
+        assert_eq!(c.surver, SurverMode::Auto);
+        assert_eq!(c.surver_threshold_mb, 20);
+        // Reachable through the nested settings key too.
+        assert!(c.apply_settings(&json!({ "surfer": { "surver": "never" } })));
+        assert_eq!(c.surver, SurverMode::Never);
     }
 }

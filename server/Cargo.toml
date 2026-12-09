@@ -1,6 +1,6 @@
 [package]
 name = "surfer-zed-server"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "EUPL-1.2"
 description = "Companion language server for the Surfer Zed extension: serves the Surfer waveform viewer (WASM) over HTTP and opens waveform files in it."
@@ -26,6 +26,16 @@ getrandom = "0.3"
 dirs = "6"
 which = "7"
 percent-encoding = "2"
+# In-process Surfer remote server ("surver") for large waveform files; the tag
+# must match SURFER_REF in scripts/build-surfer-wasm.sh (checked by a test).
+surver = { git = "https://gitlab.com/surfer-project/surfer.git", tag = "v0.7.0" }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync"] }
+# Plain-HTTP loopback client used to proxy requests to surver (no TLS).
+ureq = { version = "3", default-features = false }
+# surver only uses whoami for an informational log line. The stub backend keeps
+# whoami from linking Apple's SystemConfiguration framework, which cannot be
+# linked when cross-compiling macOS binaries with cargo-zigbuild (no SDK).
+whoami = { version = "2", default-features = false, features = ["force-stub"] }
 
 [profile.release]
 lto = true

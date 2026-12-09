@@ -124,20 +124,58 @@ pub fn delegate_base(port: u16, token: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn json_or_error(status: u16, resp: &[u8]) -> Result<serde_json::Value, String> {
+    let v: serde_json::Value = serde_json::from_slice(resp).unwrap_or_default();
+    if status == 200 {
+        Ok(v)
+    } else {
+        Err(v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("HTTP status {status}")))
+    }
+}
+
 /// Registers `path` with the surfer-zed instance owning `port` (whose token is
-/// `token`). Returns the view path (`/<token>/view/<id>`).
+/// `token`) without opening it. Returns the viewer path
+/// (`/<token>/viewer?open=<id>`), e.g. for a document link.
 pub fn delegate_register(port: u16, token: &str, path: &Path) -> Result<String, String> {
     let body = path.to_string_lossy();
     let (status, resp) = http_request(port, "POST", &format!("/{token}/register"), body.as_bytes())
         .map_err(|e| format!("request failed: {e}"))?;
-    let v: serde_json::Value = serde_json::from_slice(&resp).unwrap_or_default();
-    match (status, v.get("url").and_then(|u| u.as_str())) {
-        (200, Some(url)) => Ok(url.to_owned()),
-        _ => Err(v
-            .get("error")
-            .and_then(|e| e.as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("HTTP status {status}"))),
+    json_or_error(status, &resp)?
+        .get("url")
+        .and_then(|u| u.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| "response without url".to_owned())
+}
+
+/// Result of [`delegate_open`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct DelegatedOpen {
+    /// True if the owner pushed the file to its already open viewer tab.
+    pub pushed: bool,
+    /// Viewer path (`/<token>/viewer?open=<id>`).
+    pub url: String,
+}
+
+/// Asks the instance owning `port` to open `path`: it registers the file and
+/// pushes it to the open viewer tab if there is one.
+pub fn delegate_open(port: u16, token: &str, path: &Path) -> Result<DelegatedOpen, String> {
+    let body = path.to_string_lossy();
+    let (status, resp) = http_request(port, "POST", &format!("/{token}/open"), body.as_bytes())
+        .map_err(|e| format!("request failed: {e}"))?;
+    let v = json_or_error(status, &resp)?;
+    match (
+        v.get("pushed").and_then(|p| p.as_bool()),
+        v.get("url").and_then(|u| u.as_str()),
+    ) {
+        (Some(pushed), Some(url)) => Ok(DelegatedOpen {
+            pushed,
+            url: url.to_owned(),
+        }),
+        _ => Err("malformed response".to_owned()),
     }
 }
 
@@ -179,9 +217,23 @@ mod tests {
         let vcd = dir.join("d.vcd");
         std::fs::write(&vcd, "x").unwrap();
         let url = delegate_register(port, &state.token, &vcd).unwrap();
-        assert!(url.starts_with(&format!("/{}/view/", state.token)));
+        assert!(url.starts_with(&format!("/{}/viewer?open=", state.token)));
         assert!(delegate_register(port, "badtoken", &vcd).is_err());
         assert!(delegate_register(port, &state.token, &dir.join("d.txt")).is_err());
+
+        // /open: not pushed while no viewer tab polls, pushed afterwards.
+        let opened = delegate_open(port, &state.token, &vcd).unwrap();
+        assert!(!opened.pushed);
+        assert_eq!(opened.url, url);
+        assert!(state
+            .hub
+            .poll("tab1", 0, std::time::Duration::from_millis(10))
+            .is_none());
+        let opened = delegate_open(port, &state.token, &vcd).unwrap();
+        assert!(opened.pushed);
+        assert_eq!(state.hub.current_seq(), 1);
+        assert!(delegate_open(port, "badtoken", &vcd).is_err());
+        assert!(delegate_open(port, &state.token, &dir.join("d.txt")).is_err());
 
         // A second bind on the same port must fail.
         assert!(crate::http::HttpServer::start(addr, Arc::clone(&state)).is_err());
