@@ -12,5 +12,5 @@ languages = ["VCD"]
 
 [grammars.vcd]
 repository = "https://github.com/dr4k3y/surfer-zed"
-rev = "PLACEHOLDER_REV"
+rev = "26dd060de9b31ac570100427f88cc3d8952c634b"
 path = "grammars/tree-sitter-vcd"
