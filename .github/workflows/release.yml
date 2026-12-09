@@ -36,8 +36,10 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, kind: musl }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, kind: zigbuild }
-          - { target: aarch64-apple-darwin, os: macos-latest, kind: native }
-          - { target: x86_64-apple-darwin, os: macos-latest, kind: native }
+          # macOS binaries are cross-compiled on Linux with cargo-zigbuild: hosted
+          # macOS runners are often unavailable (capacity constraints).
+          - { target: aarch64-apple-darwin, os: ubuntu-latest, kind: zigbuild }
+          - { target: x86_64-apple-darwin, os: ubuntu-latest, kind: zigbuild }
           - { target: x86_64-pc-windows-msvc, os: windows-latest, kind: native }
     steps:
       - uses: actions/checkout@v4
